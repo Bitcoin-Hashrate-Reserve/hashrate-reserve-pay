@@ -669,6 +669,8 @@ class Shop:
             "shipped": ("Your order has shipped", "Your order is on its way.", 3),
         }[kind]
 
+        foot = ("Your order page updates by itself and shows a QR code for the address." if kind == "created"
+                else "Your order page always shows the latest status.")
         pay = ""
         if kind == "created":
             pay = f"""<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border:2px solid {ink};border-radius:10px;margin:0 0 20px">
@@ -714,7 +716,7 @@ class Shop:
 <table role="presentation" cellpadding="0" cellspacing="0" style="margin:0 0 24px"><tr><td style="background:{red};border-radius:6px"><a href="{x(link)}" style="display:inline-block;padding:13px 22px;{font}font-size:16px;font-weight:700;color:#FFFFFF;text-decoration:none">Open your order page</a></td></tr></table>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 18px"><tr>{steps}</tr></table>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 18px">{facts}</table>
-<p style="margin:0 0 24px;font-size:14px;line-height:1.5;color:{muted}">Your order page updates by itself and shows a QR code for the address. Keep its link private: anyone who has it can see the status of this order.</p>
+<p style="margin:0 0 24px;font-size:14px;line-height:1.5;color:{muted}">{foot} Keep its link private: anyone who has it can see the status of this order.</p>
 </td></tr>
 <tr><td style="background:{ink};padding:20px 28px;{font}font-size:14px;line-height:1.5;color:#ECEBE8"><strong style="color:#FFFFFF">{shop}</strong><br>Mining machines for Bitcoin on BLAKE2b, paid in XBT.</td></tr>
 </table></td></tr></table></body></html>"""
