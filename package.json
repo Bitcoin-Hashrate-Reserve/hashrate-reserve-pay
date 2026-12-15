@@ -1,0 +1,11 @@
+{
+  "name": "hashrate-reserve-pay",
+  "dependencies": {
+    "@start9labs/start-sdk": "3.1.1",
+    "bitcoin-core-startos": "github:Start9Labs/bitcoin-core-startos#fd277f19d7cf500d13258498bac1bf4bb61e4191"
+  },
+  "overrides": {
+    "@start9labs/start-sdk": "$@start9labs/start-sdk",
+    "tor-startos": "github:Start9Labs/tor-startos#5ed4b1773efc3410e7089b48db7185230ccae5c1"
+  }
+}

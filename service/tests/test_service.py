@@ -1,0 +1,411 @@
+"""Tests for the payment service, run against a simulated node and price feed.
+
+Run from the service folder:  python3 -m unittest discover -s tests -v
+"""
+import json
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+from hrpay import core
+from hrpay.core import NodeRpc, RpcError, Shop, ShopError, check_password, hash_password
+from hrpay.web import make_servers
+
+ORIGIN = "https://hashrate-reserve.shop"
+XPUB = "xpub" + "6CUGRUonZSQ4TWtTMmzXdrXDtypWKiKrhko4egpiMZbpiaQL2jkwSB1icqYh2cfDfVxdx4df189oLKnC5fSwqPfgyP3hooxujYzAu3fDVmz"
+BUYER = {"model": "kd-box", "qty": 1, "name": "Pat Buyer", "line1": "1 Main St", "city": "Springfield",
+         "region": "IL", "postal": "62701", "country": "US", "email": "pat@example.com"}
+
+
+class FakeNode:
+    """Stands in for the XBT node. Payments are placed with pay() and confirmed with confirm()."""
+
+    def __init__(self):
+        self.wallets = []
+        self.chain = "main"
+        self.height = core.BLAKE2B_HEIGHT
+        self.syncing = False
+        self.down = False
+        self.txs = {}        # txid -> {"address", "amount", "confirmations"}
+        self.imported = []
+        self.calls = []
+
+    def pay(self, address, sats, confirmations=0):
+        txid = f"{len(self.txs):064x}"
+        self.txs[txid] = {"address": address, "amount": sats, "confirmations": confirmations}
+        return txid
+
+    def confirm(self, txid, n):
+        self.txs[txid]["confirmations"] = n
+
+    def call(self, method, params=None, wallet=False, timeout=30):
+        params = params or []
+        self.calls.append(method)
+        if method not in NodeRpc.METHODS:
+            raise AssertionError(f"service made a call outside its list: {method}")
+        if self.down:
+            raise RpcError(-2, "node not reachable")
+        if method == "getblockchaininfo":
+            return {"chain": self.chain, "initialblockdownload": self.syncing, "blocks": 990000}
+        if method == "getdeploymentinfo":
+            return {"deployments": {"blake2b": {"height": self.height}}}
+        if method == "listwallets":
+            return list(self.wallets)
+        if method == "loadwallet":
+            raise RpcError(-18, "wallet not found")
+        if method == "createwallet":
+            assert params[0] == core.WALLET and params[1] is True, "wallet must be made watch-only"
+            self.wallets.append(params[0])
+            return {"name": params[0]}
+        if method == "getdescriptorinfo":
+            d = params[0]
+            if "prv" in d:
+                return {"descriptor": d, "isrange": True, "hasprivatekeys": True}
+            if not d.startswith("wpkh(xpub"):
+                raise RpcError(-5, "invalid descriptor")
+            return {"descriptor": d + "#chk", "isrange": "*" in d, "hasprivatekeys": False}
+        if method == "importdescriptors":
+            self.imported.append(params[0][0])
+            return [{"success": True}]
+        if method == "deriveaddresses":
+            return [f"bc1qfake{params[1][0]:04d}"]
+        if method == "validateaddress":
+            return {"isvalid": str(params[0]).startswith("bc1q")}
+        if method == "listreceivedbyaddress":
+            minconf, out = params[0], {}
+            for txid, t in self.txs.items():
+                if t["confirmations"] >= minconf and t["confirmations"] >= 0:
+                    e = out.setdefault(t["address"], {"address": t["address"], "amount": 0, "txids": []})
+                    e["amount"] += t["amount"]
+                    e["txids"].append(txid)
+            return [{**e, "amount": e["amount"] / core.SATS} for e in out.values()]
+        if method == "gettransaction":
+            return {"confirmations": self.txs[params[0]]["confirmations"]}
+        raise AssertionError(method)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.node = FakeNode()
+        self.rate = {"USD": 100.0, "time": time.time()}
+        self.mail = []
+        self.shop = Shop(self.tmp.name, self.node, price_fetch=lambda url: dict(self.rate),
+                         mailer=lambda to, subject, body: self.mail.append((to, subject, body)))
+        self.shop.set_descriptor(XPUB)
+        self.shop.set_stock("kd-box", 3)
+        self.shop.set_stock("hs-box", 1)
+        self.shop.tick()
+
+    def tearDown(self):
+        self.shop.db.close()
+        self.tmp.cleanup()
+
+    def order(self, **over):
+        return self.shop.create_order({**BUYER, **over})
+
+    def row(self, view):
+        return self.shop.order_by_token(view["token"])
+
+    def wait_mail(self, n):
+        for _ in range(100):
+            if len(self.mail) >= n:
+                return
+            time.sleep(0.01)
+        self.fail(f"expected {n} emails, got {len(self.mail)}")
+
+
+class Lifecycle(Base):
+    def test_price_is_locked_and_rounded_up(self):
+        v = self.order()
+        self.assertEqual(v["amount_xbt"], "4.00000000")          # 400 USD at 100 USD per XBT
+        self.rate["USD"] = 300.0
+        self.shop.price._checked = 0
+        self.assertEqual(self.shop.public_view(self.row(v))["amount_xbt"], "4.00000000")
+        self.rate["USD"] = 133.33
+        self.shop.price._checked = 0
+        self.assertEqual(self.order()["amount_xbt"], "3.00007501")  # rounded up, never down
+
+    def test_waiting_to_seen_to_paid_to_shipped(self):
+        v = self.order()
+        self.assertEqual(v["state"], "waiting")
+        self.assertEqual(self.shop.stock()["kd-box"], {"on_hand": 3, "available": 2})
+        txid = self.node.pay(v["address"], 4 * core.SATS)
+        self.shop.tick()
+        self.assertEqual(self.row(v)["state"], "seen")
+        self.node.confirm(txid, 1)
+        self.shop.tick()
+        self.assertEqual(self.row(v)["state"], "seen")
+        self.assertEqual(self.row(v)["confirmations"], 1)
+        self.node.confirm(txid, 2)
+        self.shop.tick()
+        self.assertEqual(self.row(v)["state"], "paid")
+        self.assertEqual(self.shop.stock()["kd-box"], {"on_hand": 2, "available": 2})
+        self.shop.mark_shipped(self.row(v)["id"], "1Z999")
+        pv = self.shop.public_view(self.row(v))
+        self.assertEqual((pv["state"], pv["tracking"]), ("shipped", "1Z999"))
+        self.wait_mail(3)  # created, paid, shipped (the owner notice is skipped: no from address is set)
+        subjects = " | ".join(m[1] for m in self.mail)
+        for word in ("payment details", "Payment received", "has shipped"):
+            self.assertIn(word, subjects)
+
+    def test_unpaid_order_expires_and_frees_stock(self):
+        v = self.order()
+        self.shop.db.execute("UPDATE orders SET expires = ? WHERE token = ?", (core.now() - 1, v["token"]))
+        self.shop.tick()
+        self.assertEqual(self.row(v)["state"], "expired")
+        self.assertEqual(self.shop.stock()["kd-box"]["available"], 3)
+
+    def test_payment_seen_stops_the_clock(self):
+        v = self.order()
+        self.node.pay(v["address"], 4 * core.SATS)
+        self.shop.tick()
+        self.shop.db.execute("UPDATE orders SET expires = ? WHERE token = ?", (core.now() - 1, v["token"]))
+        self.shop.tick()
+        self.assertEqual(self.row(v)["state"], "seen")
+
+    def test_dropped_transaction_returns_to_waiting(self):
+        v = self.order()
+        txid = self.node.pay(v["address"], 4 * core.SATS)
+        self.shop.tick()
+        self.node.confirm(txid, -1)  # replaced or dropped
+        self.shop.tick()
+        self.assertEqual(self.row(v)["state"], "waiting")
+
+    def test_underpaid_then_topped_up(self):
+        v = self.order()
+        self.node.pay(v["address"], 3 * core.SATS, confirmations=2)
+        self.shop.tick()
+        self.shop.tick()
+        r = self.row(v)
+        self.assertEqual((r["state"], r["reason"]), ("attention", "underpaid"))
+        self.assertEqual(self.shop.stock()["kd-box"]["available"], 2)  # still held for the buyer
+        self.node.pay(v["address"], 1 * core.SATS, confirmations=2)
+        self.shop.tick()
+        self.assertEqual(self.row(v)["state"], "paid")
+
+    def test_overpaid_is_paid_with_a_note(self):
+        v = self.order()
+        self.node.pay(v["address"], 5 * core.SATS, confirmations=3)
+        self.shop.tick()
+        r = self.row(v)
+        self.assertEqual(r["state"], "paid")
+        self.assertIn("Overpaid by 1.00000000 XBT", r["note"])
+
+    def test_late_payment_is_flagged_not_silently_accepted(self):
+        v = self.order()
+        self.shop.db.execute("UPDATE orders SET expires = ? WHERE token = ?", (core.now() - 1, v["token"]))
+        self.shop.tick()
+        self.node.pay(v["address"], 4 * core.SATS, confirmations=2)
+        self.shop.tick()
+        r = self.row(v)
+        self.assertEqual((r["state"], r["reason"]), ("attention", "late"))
+        self.assertEqual(self.shop.stock()["kd-box"]["on_hand"], 3)
+
+    def test_cancel_and_refund_put_stock_back(self):
+        v = self.order()
+        self.node.pay(v["address"], 4 * core.SATS, confirmations=2)
+        self.shop.tick()
+        self.assertEqual(self.shop.stock()["kd-box"]["on_hand"], 2)
+        self.shop.mark_refunded(self.row(v)["id"], "txid abc")
+        self.assertEqual(self.shop.stock()["kd-box"]["on_hand"], 3)
+        self.assertEqual(self.row(v)["state"], "refunded")
+
+
+class Addresses(Base):
+    def test_each_order_gets_its_own_address(self):
+        a, b = self.order(), self.order()
+        self.assertNotEqual(a["address"], b["address"])
+
+    def test_unused_address_is_reused_only_after_the_cooldown(self):
+        a = self.order()
+        self.shop.db.execute("UPDATE orders SET expires = ? WHERE token = ?", (core.now() - 1, a["token"]))
+        self.shop.tick()
+        b = self.order()
+        self.assertNotEqual(a["address"], b["address"])           # still cooling down
+        self.shop.db.execute("UPDATE addresses SET released_at = ? WHERE address = ?", (core.now() - 8 * 86400, a["address"]))
+        c = self.order()
+        self.assertEqual(c["address"], a["address"])              # cooled down, never received anything
+
+    def test_paid_address_is_never_reused(self):
+        a = self.order()
+        self.shop.db.execute("UPDATE orders SET expires = ? WHERE token = ?", (core.now() - 1, a["token"]))
+        self.shop.tick()
+        self.node.pay(a["address"], 1000)
+        self.shop.tick()
+        self.shop.db.execute("UPDATE addresses SET released_at = ? WHERE address = ?", (core.now() - 30 * 86400, a["address"]))
+        self.assertNotEqual(self.order()["address"], a["address"])
+
+
+class Safety(Base):
+    def test_private_key_is_refused(self):
+        with self.assertRaises(ShopError) as cm:
+            self.shop.set_descriptor("wpkh(xprv9s21ZrQH/0/*)")
+        self.assertEqual(cm.exception.code, "private_key")
+
+    def test_only_listed_node_calls_are_made(self):
+        rpc = NodeRpc("http://127.0.0.1:1")
+        for method in ("sendtoaddress", "dumpprivkey", "walletpassphrase", "listunspent", "stop"):
+            with self.assertRaises(RpcError):
+                rpc.call(method)
+        with self.assertRaises(RpcError):
+            rpc.call("loadwallet", ["some-other-wallet"])
+        self.assertNotIn("sendtoaddress", self.node.calls)
+
+    def test_wrong_chain_closes_the_shop(self):
+        self.node.height = None
+        self.shop.node_ok_at = 0
+        self.shop.tick()
+        self.assertEqual(self.shop.open_reason(), "node_unavailable")
+        with self.assertRaises(ShopError):
+            self.order()
+
+    def test_stale_price_closes_the_shop(self):
+        self.rate["time"] = time.time() - 3600
+        self.shop.price._checked = 0
+        self.assertEqual(self.shop.open_reason(), "price_unavailable")
+        with self.assertRaises(ShopError):
+            self.order()
+
+    def test_sold_out_and_limits(self):
+        self.order(model="hs-box")
+        with self.assertRaises(ShopError) as cm:
+            self.order(model="hs-box")
+        self.assertEqual(cm.exception.code, "sold_out")
+        for bad in ({"qty": 3}, {"qty": 0}, {"model": "antminer"}, {"country": "FR"}, {"email": "nope"},
+                    {"name": ""}, {"name": "x" * 101}, {"refund_address": "notanaddress"}, {"website": "http://spam"}):
+            with self.assertRaises(ShopError, msg=str(bad)):
+                self.order(**bad)
+
+    def test_hourly_cap(self):
+        self.shop.set("hourly_order_cap", 2)
+        self.order(), self.order()
+        with self.assertRaises(ShopError) as cm:
+            self.order()
+        self.assertEqual(cm.exception.code, "busy")
+
+    def test_buyer_view_has_no_personal_details(self):
+        text = json.dumps(self.order())
+        for secret in ("Pat Buyer", "1 Main St", "pat@example.com", "62701", "peg", "rate", "USD"):
+            self.assertNotIn(secret, text)
+
+    def test_personal_details_are_deleted_after_retention(self):
+        v = self.order()
+        self.node.pay(v["address"], 4 * core.SATS, confirmations=2)
+        self.shop.tick()
+        self.shop.mark_shipped(self.row(v)["id"], "T1")
+        self.assertEqual(self.shop.purge_personal(), 0)
+        self.shop.db.execute("UPDATE orders SET shipped_at = ? WHERE token = ?", (core.now() - 61 * 86400, v["token"]))
+        self.assertEqual(self.shop.purge_personal(), 1)
+        r = self.row(v)
+        self.assertEqual([r[f] for f in core.PERSONAL], [None] * len(core.PERSONAL))
+        self.assertEqual(r["amount_sats"], 4 * core.SATS)  # bookkeeping fields stay
+
+    def test_password_hashing(self):
+        h = hash_password("correct horse battery")
+        self.assertTrue(check_password("correct horse battery", h))
+        self.assertFalse(check_password("wrong", h))
+        self.assertFalse(check_password("x", "garbage"))
+
+
+class Http(Base):
+    def setUp(self):
+        super().setUp()
+        self.pub, self.adm = make_servers(self.shop, "127.0.0.1", 0, 0, self.tmp.name)
+        for s in (self.pub, self.adm):
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.pub.server_address[1]}"
+        self.admin = f"http://127.0.0.1:{self.adm.server_address[1]}"
+
+    def tearDown(self):
+        for s in (self.pub, self.adm):
+            s.shutdown()
+            s.server_close()
+        super().tearDown()
+
+    def req(self, url, data=None, headers=None, method=None):
+        r = urllib.request.Request(url, data=json.dumps(data).encode() if data is not None else None, headers=headers or {}, method=method)
+        try:
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                return resp.status, dict(resp.headers), resp.read()
+        except urllib.error.HTTPError as err:
+            return err.code, dict(err.headers), err.read()
+
+    def test_status_and_order_over_http(self):
+        code, headers, body = self.req(self.base + "/v1/status", headers={"Origin": ORIGIN})
+        st = json.loads(body)
+        self.assertEqual((code, st["open"], st["models"]["kd-box"]["price_xbt"]), (200, True, "4.00000000"))
+        self.assertEqual(headers["Access-Control-Allow-Origin"], ORIGIN)
+        self.assertNotIn("Python", headers.get("Server", ""))
+        self.assertNotIn("peg", body.decode())
+        code, _, body = self.req(self.base + "/v1/orders", BUYER, {"Origin": ORIGIN, "Content-Type": "application/json"})
+        self.assertEqual(code, 201)
+        token = json.loads(body)["token"]
+        code, _, body = self.req(self.base + "/v1/orders/" + token, headers={"Origin": ORIGIN})
+        self.assertEqual((code, json.loads(body)["state"]), (200, "waiting"))
+        self.assertEqual(self.req(self.base + "/v1/orders/" + "A" * 32)[0], 404)
+
+    def test_other_websites_are_refused(self):
+        self.assertEqual(self.req(self.base + "/v1/status", headers={"Origin": "https://evil.example"})[0], 403)
+        hdr = {"Content-Type": "application/json"}
+        self.assertEqual(self.req(self.base + "/v1/orders", BUYER, {**hdr, "Origin": "https://evil.example"})[0], 403)
+        self.assertEqual(self.req(self.base + "/v1/orders", BUYER, hdr)[0], 403)            # no Origin at all
+        self.assertEqual(self.req(self.base + "/v1/orders", BUYER, {"Origin": ORIGIN, "Content-Type": "text/plain"})[0], 415)
+
+    def test_order_creation_is_rate_limited_per_visitor(self):
+        hdr = {"Origin": ORIGIN, "Content-Type": "application/json"}
+        codes = [self.req(self.base + "/v1/orders", {**BUYER, "qty": 9}, hdr)[0] for _ in range(7)]
+        self.assertEqual(codes[:5], [400] * 5)
+        self.assertEqual(codes[5:], [429, 429])
+
+    def test_oversized_body_is_refused(self):
+        hdr = {"Origin": ORIGIN, "Content-Type": "application/json"}
+        self.assertEqual(self.req(self.base + "/v1/orders", {**BUYER, "name": "x" * 20000}, hdr)[0], 413)
+
+    def test_public_port_has_no_admin_and_admin_needs_a_password(self):
+        for path in ("/", "/login", "/settings", "/api/summary", "/order/1"):
+            self.assertEqual(self.req(self.base + path)[0], 404, path)
+        code, _, body = self.req(self.admin + "/")
+        self.assertIn(b"No password yet", body)   # redirected to the sign-in page
+        self.assertNotIn(b"Orders</h1>", body)
+        core.save_password(self.tmp.name, "a-long-test-password")
+        code, _, body = self.req(self.admin + "/settings")
+        self.assertIn(b"Sign in", body)
+        self.assertNotIn(b"Shop wallet key", body)
+
+    def test_admin_sign_in_and_actions(self):
+        import http.cookiejar, re, urllib.parse
+        core.save_password(self.tmp.name, "a-long-test-password")
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        post = lambda path, **f: opener.open(self.admin + path, urllib.parse.urlencode(f).encode(), timeout=10).read().decode()
+        self.assertIn("Wrong password", post("/login", password="nope"))
+        page = post("/login", password="a-long-test-password")
+        self.assertIn("Open for orders", page)
+        csrf = re.search(r"name='csrf' value='([^']+)'", page).group(1)
+        try:
+            post("/stock", **{"kd-box": "9", "hs-box": "9", "csrf": "wrong"})
+            self.fail("a form without the right token must be refused")
+        except urllib.error.HTTPError as err:
+            self.assertEqual(err.code, 403)
+        self.assertEqual(self.shop.stock()["kd-box"]["on_hand"], 3)
+        post("/stock", **{"kd-box": "7", "hs-box": "2", "csrf": csrf})
+        self.assertEqual(self.shop.stock()["kd-box"]["on_hand"], 7)
+        page = post("/test", model="kd-box", qty="1", email="me@example.com", csrf=csrf)
+        self.assertIn("Test order created", page)
+        self.assertIn("bc1qfake", page)
+        self.assertEqual(self.shop.stock()["kd-box"]["available"], 7)   # test orders never hold stock
+        page = post("/settings", csrf=csrf, **{"peg-kd-box": "1", "peg-hs-box": "400", "lock_minutes": "20", "confirmations": "2",
+                    "max_per_order": "2", "retention_days": "60", "reuse_days": "7", "countries": "US, CA",
+                    "site_url": "https://hashrate-reserve.shop", "smtp_host": "", "smtp_port": "465", "smtp_from": "", "smtp_user": ""})
+        self.assertIn("Saved.", page)
+        self.assertEqual(self.shop.get("countries"), ["US", "CA"])
+        self.assertEqual(self.shop.status()["models"]["kd-box"]["price_xbt"], "0.01000000")
+        post("/pause", paused="1", csrf=csrf)
+        self.assertEqual(self.shop.status()["reason"], "paused")
+
+
+if __name__ == "__main__":
+    unittest.main()

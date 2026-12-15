@@ -1,0 +1,657 @@
+"""Hashrate Reserve payment service: orders, price lock, address pool, payment watcher.
+
+Python standard library only. The service holds a public descriptor and never a spending key.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import secrets
+import smtplib
+import sqlite3
+import ssl
+import threading
+import time
+import urllib.error
+import urllib.request
+from email.message import EmailMessage
+
+MODELS = {"kd-box": "Goldshell KD-Box", "hs-box": "Goldshell HS-Box"}
+WALLET = "hashrate-reserve"
+IMPORT_RANGE = 999
+SATS = 100_000_000
+BLAKE2B_HEIGHT = 961640
+
+# States an order can be in. "attention" carries a reason: underpaid or late.
+OPEN_STATES = ("waiting", "seen")
+
+DEFAULTS = {
+    "descriptor": "",
+    "peg_usd": {"kd-box": 400, "hs-box": 400},
+    "lock_minutes": 20,
+    "confirmations": 2,
+    "countries": ["US"],
+    "max_per_order": 2,
+    "retention_days": 60,
+    "reuse_days": 7,
+    "paused": False,
+    "allowed_origin": "https://hashrate-reserve.shop",
+    "site_url": "https://hashrate-reserve.shop",
+    "shop_name": "Bitcoin Hashrate Reserve",
+    "price_url": "https://xbt.live/api/v1/prices",
+    "price_max_age": 300,
+    "hourly_order_cap": 30,
+    "smtp": {"host": "", "port": 465, "user": "", "password": "", "from": ""},
+}
+
+
+class ShopError(Exception):
+    """An error that is safe to show to a buyer. `code` is a short machine word."""
+
+    def __init__(self, code: str, message: str, status: int = 400):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+
+
+def now() -> int:
+    return int(time.time())
+
+
+def fmt_xbt(sats: int) -> str:
+    return f"{sats // SATS}.{sats % SATS:08d}"
+
+
+def to_sats(amount) -> int:
+    return int(round(float(amount) * SATS))
+
+
+# ------------------------------------------------------------------------------------------ node RPC
+
+class RpcError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+class NodeRpc:
+    """JSON-RPC to the owner's node. Only the calls listed here ever leave this service."""
+
+    METHODS = frozenset({
+        "getblockchaininfo", "getdeploymentinfo", "getdescriptorinfo", "deriveaddresses", "validateaddress",
+        "listwallets", "loadwallet", "createwallet", "importdescriptors", "listreceivedbyaddress",
+        "gettransaction", "getwalletinfo",
+    })
+
+    def __init__(self, url: str, cookie_file: str = "", userpass: str = ""):
+        self.url = url.rstrip("/")
+        self.cookie_file = cookie_file
+        self.userpass = userpass
+
+    def _auth(self) -> str:
+        up = self.userpass
+        if self.cookie_file:
+            with open(self.cookie_file, "r", encoding="utf-8") as f:
+                up = f.read().strip()
+        return "Basic " + base64.b64encode(up.encode()).decode()
+
+    def call(self, method: str, params=None, wallet: bool = False, timeout: float = 30):
+        if method not in self.METHODS:
+            raise RpcError(-1, f"{method} is not a call this service makes")
+        if method in ("createwallet", "loadwallet") and (params or [None])[0] != WALLET:
+            raise RpcError(-1, "this service only opens its own wallet")
+        url = self.url + (f"/wallet/{WALLET}" if wallet else "/")
+        body = json.dumps({"jsonrpc": "1.0", "id": "hrpay", "method": method, "params": params or []}).encode()
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json", "Authorization": self._auth()})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            try:
+                data = json.loads(e.read())
+            except Exception:
+                raise RpcError(e.code, f"node answered HTTP {e.code}") from None
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise RpcError(-2, f"node not reachable: {e}") from None
+        if data.get("error"):
+            raise RpcError(data["error"].get("code"), data["error"].get("message", "node error"))
+        return data.get("result")
+
+
+# --------------------------------------------------------------------------------------------- price
+
+class PriceFeed:
+    """USD per XBT from xbt.live, fetched by this service and never taken from a buyer's browser."""
+
+    def __init__(self, shop: "Shop", fetch=None):
+        self.shop = shop
+        self._fetch = fetch or self._http_fetch
+        self._lock = threading.Lock()
+        self._usd = 0.0
+        self._as_of = 0
+        self._checked = 0
+
+    def _http_fetch(self, url: str) -> dict:
+        req = urllib.request.Request(url, headers={"User-Agent": "hashrate-reserve-pay", "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read())
+
+    def usd(self) -> float:
+        """The current rate, or ShopError when it cannot be trusted."""
+        max_age = int(self.shop.get("price_max_age"))
+        with self._lock:
+            if now() - self._checked >= 20:
+                self._checked = now()
+                try:
+                    d = self._fetch(self.shop.get("price_url"))
+                    usd = float(d.get("USD"))
+                    t = float(d.get("time") or 0)
+                    if t > 1e12:
+                        t /= 1000
+                    if usd > 0:
+                        self._usd = usd
+                        self._as_of = int(t) if t > 0 else now()
+                except Exception:
+                    pass
+            if self._usd <= 0 or now() - self._as_of > max_age:
+                raise ShopError("price_unavailable", "Ordering is paused while the XBT price is unavailable.", 503)
+            return self._usd
+
+
+# ---------------------------------------------------------------------------------------------- shop
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS stock (model TEXT PRIMARY KEY, count INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS addresses (
+  id INTEGER PRIMARY KEY, descriptor TEXT NOT NULL, idx INTEGER NOT NULL, address TEXT NOT NULL UNIQUE,
+  order_id INTEGER, released_at INTEGER, ever_received INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (descriptor, idx));
+CREATE TABLE IF NOT EXISTS orders (
+  id INTEGER PRIMARY KEY, token TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, expires INTEGER NOT NULL,
+  state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', model TEXT NOT NULL, qty INTEGER NOT NULL,
+  amount_sats INTEGER NOT NULL, rate_usd REAL NOT NULL, peg_usd REAL NOT NULL, address TEXT NOT NULL,
+  name TEXT, line1 TEXT, line2 TEXT, city TEXT, region TEXT, postal TEXT, country TEXT, email TEXT,
+  refund_address TEXT, seen_sats INTEGER NOT NULL DEFAULT 0, conf_sats INTEGER NOT NULL DEFAULT 0,
+  confirmations INTEGER NOT NULL DEFAULT 0, txids TEXT NOT NULL DEFAULT '', first_seen INTEGER,
+  paid_at INTEGER, shipped_at INTEGER, closed_at INTEGER, tracking TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '', purged INTEGER NOT NULL DEFAULT 0, test INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS orders_state ON orders (state);
+"""
+
+PERSONAL = ("name", "line1", "line2", "city", "region", "postal", "country", "email", "refund_address")
+EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,24}$")
+LIMITS = {"name": 100, "line1": 120, "line2": 120, "city": 80, "region": 80, "postal": 20, "email": 254, "refund_address": 100}
+
+
+class Shop:
+    def __init__(self, data_dir: str, rpc: NodeRpc, price_fetch=None, mailer=None):
+        os.makedirs(data_dir, exist_ok=True)
+        self.data_dir = data_dir
+        self.rpc = rpc
+        self.db = sqlite3.connect(os.path.join(data_dir, "shop.db"), check_same_thread=False, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(SCHEMA)
+        self.lock = threading.RLock()
+        for m in MODELS:
+            self.db.execute("INSERT OR IGNORE INTO stock (model, count) VALUES (?, 0)", (m,))
+        self.price = PriceFeed(self, price_fetch)
+        self.mailer = mailer or self._smtp_send
+        self.node_error = "not checked yet"
+        self.node_ok_at = 0
+        self._created = []  # times of recent order creations, for the hourly cap
+
+    # ---- settings and stock
+
+    def get(self, key: str):
+        row = self.db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return json.loads(row["value"]) if row else DEFAULTS[key]
+
+    def set(self, key: str, value) -> None:
+        if key not in DEFAULTS:
+            raise KeyError(key)
+        self.db.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (key, json.dumps(value)))
+
+    def stock(self) -> dict:
+        """Units on hand and units free to sell (on hand minus those held by open orders)."""
+        with self.lock:
+            out = {}
+            for r in self.db.execute("SELECT model, count FROM stock"):
+                held = self.db.execute(
+                    "SELECT COALESCE(SUM(qty), 0) AS q FROM orders WHERE model = ? AND test = 0 AND "
+                    "(state IN ('waiting', 'seen') OR (state = 'attention' AND reason = 'underpaid'))", (r["model"],)).fetchone()["q"]
+                out[r["model"]] = {"on_hand": r["count"], "available": max(0, r["count"] - held)}
+            return out
+
+    def set_stock(self, model: str, count: int) -> None:
+        if model not in MODELS or not 0 <= count <= 10000:
+            raise ShopError("bad_stock", "Stock must be a number from 0 to 10000.")
+        self.db.execute("UPDATE stock SET count = ? WHERE model = ?", (count, model))
+
+    # ---- node and wallet
+
+    def check_node(self) -> None:
+        """Raises RpcError unless the node is on the BLAKE2b chain, synced, and the shop wallet is loaded."""
+        info = self.rpc.call("getblockchaininfo")
+        if info.get("chain") != "main":
+            raise RpcError(-3, f"the node is on {info.get('chain')}, not mainnet")
+        dep = self.rpc.call("getdeploymentinfo") or {}
+        height = (dep.get("blake2b") or {}).get("height") or ((dep.get("deployments") or {}).get("blake2b") or {}).get("height")
+        if height != BLAKE2B_HEIGHT:
+            raise RpcError(-3, "the node does not follow the BLAKE2b chain")
+        if info.get("initialblockdownload"):
+            raise RpcError(-3, "the node is still syncing")
+        if WALLET not in self.rpc.call("listwallets"):
+            try:
+                self.rpc.call("loadwallet", [WALLET, True])
+            except RpcError as e:
+                if e.code == -18:  # no such wallet yet
+                    # name, disable_private_keys, blank, passphrase, avoid_reuse, descriptors, load_on_startup, external_signer
+                    self.rpc.call("createwallet", [WALLET, True, True, "", True, True, True, False])
+                elif "already load" not in str(e).lower():
+                    raise
+
+    def set_descriptor(self, text: str) -> str:
+        """Takes an account public key (xpub) or a receive descriptor, checks it is watch-only, imports it."""
+        text = text.strip()
+        if re.fullmatch(r"[xt]pub[1-9A-HJ-NP-Za-km-z]{90,120}", text):
+            text = f"wpkh({text}/0/*)"
+        with self.lock:
+            if self.db.execute("SELECT 1 FROM orders WHERE state IN ('waiting', 'seen') LIMIT 1").fetchone():
+                raise ShopError("orders_open", "Wait until no order is waiting for payment before changing the wallet key.")
+            try:
+                self.check_node()
+                info = self.rpc.call("getdescriptorinfo", [text])
+            except RpcError as e:
+                raise ShopError("bad_descriptor", f"The node did not accept that key: {e}") from None
+            if info.get("hasprivatekeys"):
+                raise ShopError("private_key", "That contains a private key. Paste the public key only. Nothing was saved.")
+            if not info.get("isrange"):
+                raise ShopError("bad_descriptor", "The key must be an account key that can make many addresses, ending in /0/*.")
+            desc = info["descriptor"]
+            res = self.rpc.call("importdescriptors", [[{"desc": desc, "active": False, "range": [0, IMPORT_RANGE],
+                                                         "timestamp": "now", "internal": False}]], wallet=True, timeout=120)
+            if not res or not res[0].get("success"):
+                raise ShopError("bad_descriptor", "The node could not import that key.")
+            self.set("descriptor", desc)
+            return desc
+
+    def _take_address(self, order_id: int) -> str:
+        desc = self.get("descriptor")
+        cooldown = now() - int(self.get("reuse_days")) * 86400
+        row = self.db.execute(
+            "SELECT id, address FROM addresses WHERE descriptor = ? AND ever_received = 0 AND released_at IS NOT NULL "
+            "AND released_at < ? ORDER BY idx LIMIT 1", (desc, cooldown)).fetchone()
+        if row:
+            self.db.execute("UPDATE addresses SET order_id = ?, released_at = NULL WHERE id = ?", (order_id, row["id"]))
+            return row["address"]
+        nxt = self.db.execute("SELECT COALESCE(MAX(idx), -1) + 1 AS n FROM addresses WHERE descriptor = ?", (desc,)).fetchone()["n"]
+        if nxt > IMPORT_RANGE:
+            raise ShopError("addresses_used_up", "Ordering is paused. The shop needs attention from its owner.", 503)
+        addr = self.rpc.call("deriveaddresses", [desc, [nxt, nxt]])[0]
+        self.db.execute("INSERT INTO addresses (descriptor, idx, address, order_id) VALUES (?, ?, ?, ?)", (desc, nxt, addr, order_id))
+        return addr
+
+    # ---- public status
+
+    def open_reason(self) -> str:
+        """Empty when orders can be taken, otherwise a short machine word saying why not."""
+        if self.get("paused"):
+            return "paused"
+        if not self.get("descriptor"):
+            return "not_set_up"
+        if now() - self.node_ok_at > 180:
+            return "node_unavailable"
+        try:
+            self.price.usd()
+        except ShopError:
+            return "price_unavailable"
+        return ""
+
+    def quote_sats(self, model: str, qty: int = 1) -> tuple[int, float, float]:
+        usd = self.price.usd()
+        peg = float(self.get("peg_usd")[model])
+        return math.ceil(peg * qty / usd * SATS), usd, peg
+
+    def status(self) -> dict:
+        reason = self.open_reason()
+        st = self.stock()
+        models = {}
+        for m, title in MODELS.items():
+            entry = {"name": title, "available": st[m]["available"]}
+            if not reason:
+                try:
+                    entry["price_xbt"] = fmt_xbt(self.quote_sats(m)[0])
+                except ShopError:
+                    pass
+            models[m] = entry
+        return {"open": not reason, "reason": reason, "models": models, "max_per_order": int(self.get("max_per_order")),
+                "countries": self.get("countries"), "lock_minutes": int(self.get("lock_minutes"))}
+
+    # ---- orders
+
+    def create_order(self, data: dict, test: bool = False) -> dict:
+        if not isinstance(data, dict):
+            raise ShopError("bad_request", "The order could not be read.")
+        if data.get("website"):  # a field real buyers never see or fill
+            raise ShopError("bad_request", "The order could not be read.")
+        model = data.get("model")
+        if model not in MODELS:
+            raise ShopError("bad_model", "Choose a machine.")
+        try:
+            qty = int(data.get("qty", 1))
+        except (TypeError, ValueError):
+            qty = 0
+        if not 1 <= qty <= int(self.get("max_per_order")):
+            raise ShopError("bad_qty", f"Order between 1 and {self.get('max_per_order')} machines.")
+        clean = {}
+        for f, limit in LIMITS.items():
+            v = data.get(f) or ""
+            if not isinstance(v, str):
+                raise ShopError("bad_field", "One of the fields could not be read.")
+            v = " ".join(v.split())
+            if len(v) > limit or any(ord(c) < 32 for c in v):
+                raise ShopError("bad_field", f"The {f.replace('_', ' ')} is too long.")
+            clean[f] = v
+        for f, label in (("name", "name"), ("line1", "street address"), ("city", "city"), ("postal", "postal code"), ("email", "email")):
+            if not clean[f]:
+                raise ShopError("missing_field", f"Enter your {label}.")
+        if not EMAIL_RE.match(clean["email"]):
+            raise ShopError("bad_email", "Enter a valid email address.")
+        country = str(data.get("country") or "").upper()[:2]
+        if country not in self.get("countries"):
+            raise ShopError("bad_country", "We do not ship to that country yet.")
+        clean["country"] = country
+        if clean["refund_address"]:
+            try:
+                ok = self.rpc.call("validateaddress", [clean["refund_address"]]).get("isvalid")
+            except RpcError:
+                ok = False
+            if not ok:
+                raise ShopError("bad_refund_address", "The refund address is not a valid XBT address.")
+
+        with self.lock:
+            reason = self.open_reason()
+            if reason and not (test and reason == "paused"):
+                raise ShopError(reason, "Ordering is paused right now.", 503)
+            cutoff = now() - 3600
+            self._created = [t for t in self._created if t > cutoff]
+            if not test and len(self._created) >= int(self.get("hourly_order_cap")):
+                raise ShopError("busy", "The shop is busy. Try again in a little while.", 429)
+            if not test and self.stock()[model]["available"] < qty:
+                raise ShopError("sold_out", "That machine just sold out.", 409)
+            sats, usd, peg = self.quote_sats(model, qty)
+            token = secrets.token_urlsafe(24)
+            t = now()
+            cur = self.db.execute(
+                "INSERT INTO orders (token, created, expires, state, model, qty, amount_sats, rate_usd, peg_usd, address, "
+                "name, line1, line2, city, region, postal, country, email, refund_address, test) "
+                "VALUES (?, ?, ?, 'waiting', ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (token, t, t + int(self.get("lock_minutes")) * 60, model, qty, sats, usd, peg * qty,
+                 clean["name"], clean["line1"], clean["line2"], clean["city"], clean["region"], clean["postal"],
+                 clean["country"], clean["email"], clean["refund_address"], 1 if test else 0))
+            oid = cur.lastrowid
+            try:
+                addr = self._take_address(oid)
+            except (RpcError, ShopError):
+                self.db.execute("DELETE FROM orders WHERE id = ?", (oid,))
+                raise ShopError("node_unavailable", "Ordering is paused right now.", 503) from None
+            self.db.execute("UPDATE orders SET address = ? WHERE id = ?", (addr, oid))
+            self._created.append(t)
+            order = self.order_by_id(oid)
+        self.send_order_email(order, "created")
+        return self.public_view(order)
+
+    def order_by_id(self, oid: int):
+        return self.db.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
+
+    def order_by_token(self, token: str):
+        if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{20,64}", token):
+            return None
+        return self.db.execute("SELECT * FROM orders WHERE token = ?", (token,)).fetchone()
+
+    def public_view(self, o) -> dict:
+        """What a buyer holding the private link may see. No name, address or email."""
+        return {
+            "token": o["token"], "state": o["state"], "reason": o["reason"] if o["state"] == "attention" else "",
+            "model": o["model"], "model_name": MODELS.get(o["model"], o["model"]), "qty": o["qty"],
+            "amount_xbt": fmt_xbt(o["amount_sats"]), "address": o["address"], "created": o["created"],
+            "expires": o["expires"], "received_xbt": fmt_xbt(o["seen_sats"]), "confirmations": o["confirmations"],
+            "confirmations_needed": int(self.get("confirmations")), "tracking": o["tracking"], "now": now(),
+        }
+
+    def _set_state(self, o, state: str, reason: str = "", **extra) -> None:
+        cols = {"state": state, "reason": reason, **extra}
+        sets = ", ".join(f"{k} = ?" for k in cols)
+        self.db.execute(f"UPDATE orders SET {sets} WHERE id = ?", (*cols.values(), o["id"]))
+
+    def tick(self) -> None:
+        """One pass of the payment watcher. Safe to call as often as wanted."""
+        try:
+            self.check_node()
+            if not self.get("descriptor"):
+                self.node_ok_at, self.node_error = now(), ""
+                return
+            need = int(self.get("confirmations"))
+            seen = {r["address"]: r for r in self.rpc.call("listreceivedbyaddress", [0, False, True], wallet=True)}
+            conf = {r["address"]: r for r in self.rpc.call("listreceivedbyaddress", [need, False, True], wallet=True)}
+            self.node_ok_at, self.node_error = now(), ""
+        except RpcError as e:
+            self.node_error = str(e)
+            return
+
+        events = []
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT o.* FROM orders o WHERE o.state IN ('waiting', 'seen') OR (o.state = 'attention' AND o.reason = 'underpaid') "
+                "OR (o.state = 'expired' AND EXISTS (SELECT 1 FROM addresses a WHERE a.order_id = o.id AND a.address = o.address))").fetchall()
+            for o in rows:
+                s = seen.get(o["address"])
+                seen_sats = to_sats(s["amount"]) if s else 0
+                conf_sats = to_sats(conf[o["address"]]["amount"]) if o["address"] in conf else 0
+                txids = list(s.get("txids") or []) if s else []
+                confirmations = 0
+                if txids:
+                    counts = []
+                    for txid in txids[:20]:
+                        try:
+                            counts.append(int(self.rpc.call("gettransaction", [txid, True], wallet=True).get("confirmations", 0)))
+                        except RpcError:
+                            counts.append(0)
+                    confirmations = max(0, min(counts))
+                if seen_sats:
+                    self.db.execute("UPDATE addresses SET ever_received = 1 WHERE address = ?", (o["address"],))
+                self.db.execute("UPDATE orders SET seen_sats = ?, conf_sats = ?, confirmations = ?, txids = ? WHERE id = ?",
+                                (seen_sats, conf_sats, confirmations, ",".join(txids), o["id"]))
+                state, t = o["state"], now()
+
+                if state == "expired":
+                    if seen_sats:
+                        self._set_state(o, "attention", "late", first_seen=t)
+                        events.append((o["id"], "attention"))
+                    continue
+                if conf_sats >= o["amount_sats"]:
+                    if not o["test"]:
+                        self.db.execute("UPDATE stock SET count = MAX(0, count - ?) WHERE model = ?", (o["qty"], o["model"]))
+                    note = o["note"]
+                    if conf_sats > o["amount_sats"]:
+                        note = (note + " " if note else "") + f"Overpaid by {fmt_xbt(conf_sats - o['amount_sats'])} XBT."
+                    self._set_state(o, "paid", "", paid_at=t, note=note, first_seen=o["first_seen"] or t)
+                    events.append((o["id"], "paid"))
+                elif state == "waiting":
+                    if seen_sats:
+                        self._set_state(o, "seen", "", first_seen=t)
+                    elif t > o["expires"]:
+                        self._set_state(o, "expired", "", closed_at=t)
+                        self.db.execute("UPDATE addresses SET released_at = ? WHERE order_id = ? AND address = ?", (t, o["id"], o["address"]))
+                elif state == "seen":
+                    if not seen_sats:  # the transaction was dropped or replaced
+                        if t > o["expires"]:
+                            self._set_state(o, "expired", "", closed_at=t)
+                            self.db.execute("UPDATE addresses SET released_at = ? WHERE order_id = ? AND address = ?", (t, o["id"], o["address"]))
+                        else:
+                            self._set_state(o, "waiting", "")
+                    elif conf_sats and conf_sats == seen_sats:  # fully confirmed and still short
+                        self._set_state(o, "attention", "underpaid")
+                        events.append((o["id"], "attention"))
+        for oid, kind in events:
+            o = self.order_by_id(oid)
+            if kind == "paid":
+                self.send_order_email(o, "paid")
+            self.notify_owner(o, kind)
+
+    # ---- owner actions
+
+    def mark_shipped(self, oid: int, tracking: str) -> None:
+        o = self.order_by_id(oid)
+        if not o or o["state"] != "paid":
+            raise ShopError("bad_state", "Only a paid order can be marked shipped.")
+        tracking = " ".join(str(tracking).split())[:120]
+        self._set_state(o, "shipped", "", shipped_at=now(), tracking=tracking)
+        self.send_order_email(self.order_by_id(oid), "shipped")
+
+    def cancel(self, oid: int) -> None:
+        o = self.order_by_id(oid)
+        if not o or o["state"] in ("shipped", "cancelled", "refunded"):
+            raise ShopError("bad_state", "That order cannot be cancelled.")
+        with self.lock:
+            if o["state"] == "paid" and not o["test"]:
+                self.db.execute("UPDATE stock SET count = count + ? WHERE model = ?", (o["qty"], o["model"]))
+            self._set_state(o, "cancelled", "", closed_at=now())
+            if not o["seen_sats"]:
+                self.db.execute("UPDATE addresses SET released_at = ? WHERE order_id = ? AND address = ?", (now(), oid, o["address"]))
+
+    def mark_refunded(self, oid: int, note: str) -> None:
+        o = self.order_by_id(oid)
+        if not o:
+            raise ShopError("bad_state", "No such order.")
+        with self.lock:
+            if o["state"] == "paid" and not o["test"]:
+                self.db.execute("UPDATE stock SET count = count + ? WHERE model = ?", (o["qty"], o["model"]))
+            self._set_state(o, "refunded", "", closed_at=now(), note=(o["note"] + " " if o["note"] else "") + "Refunded. " + str(note)[:300])
+
+    def set_note(self, oid: int, note: str) -> None:
+        self.db.execute("UPDATE orders SET note = ? WHERE id = ?", (str(note)[:1000], oid))
+
+    def purge_personal(self) -> int:
+        """Removes buyers' personal details once they are no longer needed. Returns how many orders were cleaned."""
+        t = now()
+        keep = int(self.get("retention_days")) * 86400
+        sets = ", ".join(f"{f} = NULL" for f in PERSONAL)
+        cur = self.db.execute(
+            f"UPDATE orders SET {sets}, purged = 1 WHERE purged = 0 AND ("
+            "(state = 'shipped' AND shipped_at < ?) OR (state IN ('expired', 'cancelled', 'refunded') AND closed_at < ?))",
+            (t - keep, t - 7 * 86400))
+        return cur.rowcount
+
+    def summary(self) -> dict:
+        count = lambda where: self.db.execute(f"SELECT COUNT(*) AS n FROM orders WHERE {where}").fetchone()["n"]
+        return {"node_error": self.node_error if now() - self.node_ok_at > 180 else "", "reason": self.open_reason(),
+                "to_ship": count("state = 'paid' AND test = 0"), "attention": count("state = 'attention'"),
+                "waiting": count("state IN ('waiting', 'seen')"), "stock": self.stock()}
+
+    # ---- email
+
+    def _smtp_send(self, to: str, subject: str, body: str) -> None:
+        cfg = self.get("smtp")
+        if not cfg.get("host") or not cfg.get("from"):
+            return
+        msg = EmailMessage()
+        msg["From"] = f"{self.get('shop_name')} <{cfg['from']}>"
+        msg["To"] = to
+        msg["Subject"] = subject
+        msg.set_content(body)
+        ctx = ssl.create_default_context()
+        port = int(cfg.get("port") or 465)
+        # local_hostname is fixed so the message never carries this server's own name.
+        if port == 465:
+            server = smtplib.SMTP_SSL(cfg["host"], port, local_hostname="shop.invalid", timeout=30, context=ctx)
+        else:
+            server = smtplib.SMTP(cfg["host"], port, local_hostname="shop.invalid", timeout=30)
+            server.starttls(context=ctx)
+        with server:
+            if cfg.get("user"):
+                server.login(cfg["user"], cfg.get("password", ""))
+            server.send_message(msg)
+
+    def _send_async(self, to: str, subject: str, body: str) -> None:
+        def run():
+            try:
+                self.mailer(to, subject, body)
+            except Exception as e:  # mail trouble must never stop an order
+                print(f"email not sent: {type(e).__name__}", flush=True)
+        threading.Thread(target=run, daemon=True).start()
+
+    def send_order_email(self, o, kind: str) -> None:
+        if not o or not o["email"]:
+            return
+        shop, link = self.get("shop_name"), f"{self.get('site_url')}/order/?id={o['token']}"
+        item = f"{o['qty']} x {MODELS.get(o['model'], o['model'])}"
+        if kind == "created":
+            subject = f"Your order at {shop}: payment details"
+            body = (f"Thanks for your order.\n\nItem: {item}\nAmount to pay: {fmt_xbt(o['amount_sats'])} XBT\n"
+                    f"Pay to this address: {o['address']}\n\nThis price is held for {self.get('lock_minutes')} minutes. "
+                    f"Send the exact amount in one payment.\n\nFollow your order here:\n{link}\n\n"
+                    "Keep that link private. Anyone who has it can see the status of this order.\n")
+        elif kind == "paid":
+            subject = f"Payment received at {shop}"
+            body = f"Your payment is confirmed.\n\nItem: {item}\nWe will email you again when it ships.\n\nOrder status:\n{link}\n"
+        elif kind == "shipped":
+            subject = f"Your order from {shop} has shipped"
+            body = f"Your order is on its way.\n\nItem: {item}\nTracking: {o['tracking'] or 'not provided'}\n\nOrder status:\n{link}\n"
+        else:
+            return
+        self._send_async(o["email"], subject, body)
+
+    def notify_owner(self, o, kind: str) -> None:
+        to = (self.get("smtp") or {}).get("from")
+        if not to or not o or o["test"]:
+            return
+        what = "A paid order is ready to ship" if kind == "paid" else f"An order needs attention ({o['reason']})"
+        self._send_async(to, f"{self.get('shop_name')}: {what.lower()}",
+                         f"{what}.\n\nOrder {o['id']}: {o['qty']} x {MODELS.get(o['model'], o['model'])}, "
+                         f"{fmt_xbt(o['amount_sats'])} XBT.\nOpen the admin screen for details.\n")
+
+
+# ------------------------------------------------------------------------------------- admin password
+
+def hash_password(password: str, salt: bytes | None = None, rounds: int = 300_000) -> str:
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, rounds)
+    return f"pbkdf2${rounds}${salt.hex()}${digest.hex()}"
+
+
+def check_password(password: str, stored: str) -> bool:
+    try:
+        _, rounds, salt, digest = stored.split("$")
+        got = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), int(rounds)).hex()
+    except (ValueError, AttributeError):
+        return False
+    return hmac.compare_digest(got, digest)
+
+
+def auth_path(data_dir: str) -> str:
+    return os.path.join(data_dir, "auth.json")
+
+
+def save_password(data_dir: str, password: str) -> None:
+    os.makedirs(data_dir, exist_ok=True)
+    tmp = auth_path(data_dir) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"hash": hash_password(password), "changed": now()}, f)
+    os.replace(tmp, auth_path(data_dir))
+
+
+def load_password_hash(data_dir: str) -> str:
+    try:
+        with open(auth_path(data_dir), "r", encoding="utf-8") as f:
+            return json.load(f).get("hash", "")
+    except (OSError, ValueError):
+        return ""
