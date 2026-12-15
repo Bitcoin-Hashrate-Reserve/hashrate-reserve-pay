@@ -74,16 +74,14 @@ class FakeNode:
             return [f"bc1qfake{params[1][0]:04d}"]
         if method == "validateaddress":
             return {"isvalid": str(params[0]).startswith("bc1q")}
-        if method == "listreceivedbyaddress":
-            minconf, out = params[0], {}
-            for txid, t in self.txs.items():
-                if t["confirmations"] >= minconf and t["confirmations"] >= 0:
-                    e = out.setdefault(t["address"], {"address": t["address"], "amount": 0, "txids": []})
-                    e["amount"] += t["amount"]
-                    e["txids"].append(txid)
-            return [{**e, "amount": e["amount"] / core.SATS} for e in out.values()]
-        if method == "gettransaction":
-            return {"confirmations": self.txs[params[0]]["confirmations"]}
+        if method == "listsinceblock":
+            # Like the real node: every payment to any address of the wallet, including addresses the node
+            # never handed out itself, and replaced transactions with confirmations below zero.
+            assert wallet, "listsinceblock must be asked of the shop wallet"
+            txs = [{"address": t["address"], "category": "receive", "amount": t["amount"] / core.SATS,
+                    "confirmations": t["confirmations"], "txid": txid, "vout": 0} for txid, t in self.txs.items()]
+            txs.append({"address": "bc1qsomeoneelse", "category": "send", "amount": -1.0, "confirmations": 5, "txid": "ff" * 32})
+            return {"transactions": txs, "removed": [], "lastblock": "00" * 32}
         raise AssertionError(method)
 
 
@@ -184,6 +182,18 @@ class Lifecycle(Base):
         self.assertEqual((r["state"], r["reason"]), ("attention", "underpaid"))
         self.assertEqual(self.shop.stock()["kd-box"]["available"], 2)  # still held for the buyer
         self.node.pay(v["address"], 1 * core.SATS, confirmations=2)
+        self.shop.tick()
+        self.assertEqual(self.row(v)["state"], "paid")
+
+    def test_two_payments_add_up_and_confirmations_show_the_lowest(self):
+        v = self.order()
+        self.node.pay(v["address"], 3 * core.SATS, confirmations=5)
+        late = self.node.pay(v["address"], 1 * core.SATS, confirmations=0)
+        self.shop.tick()
+        r = self.row(v)
+        self.assertEqual((r["state"], r["seen_sats"], r["conf_sats"], r["confirmations"]), ("seen", 4 * core.SATS, 3 * core.SATS, 0))
+        self.assertEqual(len(r["txids"].split(",")), 2)
+        self.node.confirm(late, 2)
         self.shop.tick()
         self.assertEqual(self.row(v)["state"], "paid")
 

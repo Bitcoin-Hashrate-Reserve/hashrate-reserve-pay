@@ -85,8 +85,7 @@ class NodeRpc:
 
     METHODS = frozenset({
         "getblockchaininfo", "getdeploymentinfo", "getdescriptorinfo", "deriveaddresses", "validateaddress",
-        "listwallets", "loadwallet", "createwallet", "importdescriptors", "listreceivedbyaddress",
-        "gettransaction", "getwalletinfo",
+        "listwallets", "loadwallet", "createwallet", "importdescriptors", "listsinceblock", "getwalletinfo",
     })
 
     def __init__(self, url: str, cookie_file: str = "", userpass: str = ""):
@@ -440,8 +439,23 @@ class Shop:
                 self.node_ok_at, self.node_error = now(), ""
                 return
             need = int(self.get("confirmations"))
-            seen = {r["address"]: r for r in self.rpc.call("listreceivedbyaddress", [0, False, True], wallet=True)}
-            conf = {r["address"]: r for r in self.rpc.call("listreceivedbyaddress", [need, False, True], wallet=True)}
+            # Every payment the shop wallet has received, by address. listsinceblock is used because it reports
+            # all of the wallet's addresses; listreceivedbyaddress leaves out any the node did not hand out itself.
+            # blockhash, target_confirmations, include_watchonly, include_removed, include_change
+            history = self.rpc.call("listsinceblock", [None, 1, True, True, True], wallet=True, timeout=120)
+            received: dict[str, dict] = {}
+            for e in history.get("transactions") or []:
+                n = int(e.get("confirmations", 0))
+                if e.get("category") != "receive" or not e.get("address") or n < 0:
+                    continue  # n below zero: the transaction was replaced or dropped
+                r = received.setdefault(e["address"], {"seen": 0, "conf": 0, "txids": [], "min": None})
+                sats = to_sats(e["amount"])
+                r["seen"] += sats
+                if n >= need:
+                    r["conf"] += sats
+                if e["txid"] not in r["txids"]:
+                    r["txids"].append(e["txid"])
+                r["min"] = n if r["min"] is None else min(r["min"], n)
             self.node_ok_at, self.node_error = now(), ""
         except RpcError as e:
             self.node_error = str(e)
@@ -453,19 +467,11 @@ class Shop:
                 "SELECT o.* FROM orders o WHERE o.state IN ('waiting', 'seen') OR (o.state = 'attention' AND o.reason = 'underpaid') "
                 "OR (o.state = 'expired' AND EXISTS (SELECT 1 FROM addresses a WHERE a.order_id = o.id AND a.address = o.address))").fetchall()
             for o in rows:
-                s = seen.get(o["address"])
-                seen_sats = to_sats(s["amount"]) if s else 0
-                conf_sats = to_sats(conf[o["address"]]["amount"]) if o["address"] in conf else 0
-                txids = list(s.get("txids") or []) if s else []
-                confirmations = 0
-                if txids:
-                    counts = []
-                    for txid in txids[:20]:
-                        try:
-                            counts.append(int(self.rpc.call("gettransaction", [txid, True], wallet=True).get("confirmations", 0)))
-                        except RpcError:
-                            counts.append(0)
-                    confirmations = max(0, min(counts))
+                r = received.get(o["address"])
+                seen_sats = r["seen"] if r else 0
+                conf_sats = r["conf"] if r else 0
+                txids = r["txids"][:20] if r else []
+                confirmations = r["min"] if r else 0
                 if seen_sats:
                     self.db.execute("UPDATE addresses SET ever_received = 1 WHERE address = ?", (o["address"],))
                 self.db.execute("UPDATE orders SET seen_sats = ?, conf_sats = ?, confirmations = ?, txids = ? WHERE id = ?",
