@@ -576,11 +576,13 @@ class Shop:
         msg.set_content(body)
         ctx = ssl.create_default_context()
         port = int(cfg.get("port") or 465)
-        # local_hostname is fixed so the message never carries this server's own name.
+        # The name given to the mail server is the shop's public domain, never this server's own name.
+        # Google's relay expects a real domain here.
+        hello = self.get("site_url").split("://", 1)[-1].split("/", 1)[0] or "shop.invalid"
         if port == 465:
-            server = smtplib.SMTP_SSL(cfg["host"], port, local_hostname="shop.invalid", timeout=30, context=ctx)
+            server = smtplib.SMTP_SSL(cfg["host"], port, local_hostname=hello, timeout=30, context=ctx)
         else:
-            server = smtplib.SMTP(cfg["host"], port, local_hostname="shop.invalid", timeout=30)
+            server = smtplib.SMTP(cfg["host"], port, local_hostname=hello, timeout=30)
             server.starttls(context=ctx)
         with server:
             if cfg.get("user"):
