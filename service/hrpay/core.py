@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html as _html
 import json
 import math
 import os
@@ -570,17 +571,17 @@ class Shop:
         cfg = self.get("smtp")
         return bool(self.get("mail_hook").get("url") or (cfg.get("host") and cfg.get("from")))
 
-    def _send_mail(self, to: str, subject: str, body: str) -> None:
+    def _send_mail(self, to: str, subject: str, body: str, html: str = "") -> None:
         """Sends through the Google Apps Script web address when one is set, otherwise through the mail server."""
         hook = self.get("mail_hook")
         if hook.get("url"):
-            return self._hook_send(hook, to, subject, body)
-        return self._smtp_send(to, subject, body)
+            return self._hook_send(hook, to, subject, body, html)
+        return self._smtp_send(to, subject, body, html)
 
-    def _hook_send(self, hook: dict, to: str, subject: str, body: str) -> None:
+    def _hook_send(self, hook: dict, to: str, subject: str, body: str, html: str = "") -> None:
         # An ordinary HTTPS request, for servers whose provider blocks the mail ports.
         data = json.dumps({"secret": hook.get("secret", ""), "to": to, "subject": subject, "body": body,
-                           "name": self.get("shop_name")}).encode()
+                           "html": html, "name": self.get("shop_name")}).encode()
         req = urllib.request.Request(hook["url"], data=data, headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=30) as r:
             raw = r.read(4096)
@@ -599,7 +600,7 @@ class Shop:
             self.set("mail_hook", hook)
         return MAIL_SCRIPT.replace("SECRET_GOES_HERE", hook["secret"])
 
-    def _smtp_send(self, to: str, subject: str, body: str) -> None:
+    def _smtp_send(self, to: str, subject: str, body: str, html: str = "") -> None:
         cfg = self.get("smtp")
         if not cfg.get("host") or not cfg.get("from"):
             return
@@ -608,6 +609,8 @@ class Shop:
         msg["To"] = to
         msg["Subject"] = subject
         msg.set_content(body)
+        if html:
+            msg.add_alternative(html, subtype="html")
         ctx = ssl.create_default_context()
         port = int(cfg.get("port") or 465)
         # The name given to the mail server is the shop's public domain, never this server's own name.
@@ -623,10 +626,10 @@ class Shop:
                 server.login(cfg["user"], cfg.get("password", ""))
             server.send_message(msg)
 
-    def _send_async(self, to: str, subject: str, body: str) -> None:
+    def _send_async(self, to: str, subject: str, body: str, html: str = "") -> None:
         def run():
             try:
-                self.mailer(to, subject, body)
+                self.mailer(to, subject, body, html)
             except Exception as e:  # mail trouble must never stop an order
                 print(f"email not sent: {type(e).__name__}", flush=True)
         threading.Thread(target=run, daemon=True).start()
@@ -650,7 +653,71 @@ class Shop:
             body = f"Your order is on its way.\n\nItem: {item}\nTracking: {o['tracking'] or 'not provided'}\n\nOrder status:\n{link}\n"
         else:
             return
-        self._send_async(o["email"], subject, body)
+        self._send_async(o["email"], subject, body, self.order_email_html(o, kind, link))
+
+    def order_email_html(self, o, kind: str, link: str) -> str:
+        """The same message, styled like the order page. Plain tables and inline styles, as email programs need."""
+        x = _html.escape
+        shop, site = x(self.get("shop_name")), self.get("site_url")
+        red, ink, muted, line, soft = "#9B091C", "#1C1B1A", "#55524E", "#D9D6D1", "#F6F5F3"
+        font = "font-family:Helvetica,Arial,sans-serif;"
+        item = x(f"{o['qty']} x {MODELS.get(o['model'], o['model'])}")
+        amount = fmt_xbt(o["amount_sats"])
+        title, lede, at = {
+            "created": ("Your order", "Send your payment to finish this order.", 0),
+            "paid": ("Payment confirmed", "Thank you. We will email you again when your order ships.", 2),
+            "shipped": ("Your order has shipped", "Your order is on its way.", 3),
+        }[kind]
+
+        pay = ""
+        if kind == "created":
+            pay = f"""<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border:2px solid {ink};border-radius:10px;margin:0 0 20px">
+<tr><td style="padding:20px 22px;{font}">
+<p style="margin:0;font-size:14px;color:{muted}">Send exactly</p>
+<p style="margin:4px 0 14px;font-size:26px;line-height:1.2;font-weight:800;color:{ink}">{amount} XBT</p>
+<p style="margin:0;font-size:14px;color:{muted}">To this address</p>
+<p style="margin:4px 0 14px;font-family:Menlo,Consolas,monospace;font-size:14px;color:{ink};word-break:break-all">{x(o['address'])}</p>
+<p style="margin:0;font-size:15px;font-weight:700;color:{red}">Price held for {int(self.get('lock_minutes'))} minutes from when you ordered</p>
+</td></tr></table>
+<ul style="margin:0 0 20px;padding:0 0 0 20px;{font}font-size:15px;line-height:1.6;color:{ink}">
+<li>Send XBT only. That is Bitcoin on the BLAKE2b chain.</li>
+<li>Send the full amount in one payment.</li>
+<li>A very low network fee can delay your order. Your price stays locked once the payment is seen.</li>
+</ul>"""
+
+        steps = ""
+        for i, name in enumerate(("Waiting for payment", "Payment seen", "Paid", "Shipped")):
+            color = red if i == at else ink if i < at else line
+            text = ink if i <= at else muted
+            weight = "700" if i == at else "400"
+            steps += (f'<td width="25%" valign="top" style="padding:0 3px"><div style="border-top:5px solid {color};padding-top:8px;'
+                      f'{font}font-size:13px;line-height:1.3;color:{text};font-weight:{weight}">{name}</div></td>')
+
+        rows = [("Item", item), ("Amount", f"{amount} XBT")]
+        if kind == "shipped":
+            rows.append(("Tracking", x(o["tracking"] or "Not provided")))
+        facts = "".join(
+            f'<tr><td style="padding:10px 0;border-bottom:1px solid {line};{font}font-size:15px;color:{muted}">{k}</td>'
+            f'<td align="right" style="padding:10px 0;border-bottom:1px solid {line};{font}font-size:15px;font-weight:600;color:{ink}">{v}</td></tr>'
+            for k, v in rows)
+
+        return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{x(title)}</title></head>
+<body style="margin:0;padding:0;background:{soft}">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:{soft}"><tr><td align="center" style="padding:0 12px 24px">
+<table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:100%;max-width:600px;background:#FFFFFF">
+<tr><td style="background:{red};padding:9px 16px;text-align:center;{font}font-size:14px;font-weight:600;color:#FFFFFF">Every order is paid in XBT.</td></tr>
+<tr><td style="padding:14px 28px;border-bottom:1px solid {line}"><a href="{x(site)}" style="text-decoration:none"><img src="{x(site)}/assets/img/hashrate-reserve-2.jpeg" width="190" alt="{shop}" style="display:block;border:0;width:190px;height:auto;{font}font-size:18px;font-weight:700;color:{ink}"></a></td></tr>
+<tr><td style="padding:28px 28px 8px;{font}">
+<h1 style="margin:0 0 8px;font-size:32px;line-height:1.1;font-weight:800;color:{ink}">{x(title)}</h1>
+<p style="margin:0 0 20px;font-size:17px;line-height:1.5;color:{muted}">{x(lede)}</p>
+{pay}
+<table role="presentation" cellpadding="0" cellspacing="0" style="margin:0 0 24px"><tr><td style="background:{red};border-radius:6px"><a href="{x(link)}" style="display:inline-block;padding:13px 22px;{font}font-size:16px;font-weight:700;color:#FFFFFF;text-decoration:none">Open your order page</a></td></tr></table>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 18px"><tr>{steps}</tr></table>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 18px">{facts}</table>
+<p style="margin:0 0 24px;font-size:14px;line-height:1.5;color:{muted}">Your order page updates by itself and shows a QR code for the address. Keep its link private: anyone who has it can see the status of this order.</p>
+</td></tr>
+<tr><td style="background:{ink};padding:20px 28px;{font}font-size:14px;line-height:1.5;color:#ECEBE8"><strong style="color:#FFFFFF">{shop}</strong><br>Mining machines for Bitcoin on BLAKE2b, paid in XBT.</td></tr>
+</table></td></tr></table></body></html>"""
 
     def notify_owner(self, o, kind: str) -> None:
         to = (self.get("smtp") or {}).get("from")
@@ -669,7 +736,9 @@ function doPost(e) {
   try {
     var d = JSON.parse(e.postData.contents);
     if (d.secret !== SECRET) return answer(false);
-    GmailApp.sendEmail(d.to, d.subject, d.body, { name: d.name });
+    var options = { name: d.name };
+    if (d.html) options.htmlBody = d.html;
+    GmailApp.sendEmail(d.to, d.subject, d.body, options);
     return answer(true);
   } catch (err) {
     return answer(false);

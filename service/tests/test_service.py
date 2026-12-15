@@ -92,7 +92,7 @@ class Base(unittest.TestCase):
         self.rate = {"USD": 100.0, "time": time.time()}
         self.mail = []
         self.shop = Shop(self.tmp.name, self.node, price_fetch=lambda url: dict(self.rate),
-                         mailer=lambda to, subject, body: self.mail.append((to, subject, body)))
+                         mailer=lambda to, subject, body, html="": self.mail.append((to, subject, body, html)))
         self.shop.set_descriptor(XPUB)
         self.shop.set_stock("kd-box", 3)
         self.shop.set_stock("hs-box", 1)
@@ -149,6 +149,12 @@ class Lifecycle(Base):
         subjects = " | ".join(m[1] for m in self.mail)
         for word in ("payment details", "Payment received", "has shipped"):
             self.assertIn(word, subjects)
+        created = next(m for m in self.mail if "payment details" in m[1])
+        self.assertIn("4.00000000 XBT", created[3])          # the styled version carries the same facts
+        self.assertIn(v["address"], created[3])
+        self.assertIn("/order/?id=" + v["token"], created[3])
+        self.assertNotIn("USD", created[3])
+        self.assertIn("1Z999", next(m for m in self.mail if "has shipped" in m[1])[3])
 
     def test_unpaid_order_expires_and_frees_stock(self):
         v = self.order()
@@ -342,8 +348,9 @@ class Safety(Base):
             self.assertFalse(self.shop.mail_ready())
             self.shop.set("mail_hook", {"url": f"http://127.0.0.1:{srv.server_address[1]}/exec", "secret": got_secret})
             self.assertTrue(self.shop.mail_ready())
-            self.shop._send_mail("pat@example.com", "Hello", "Body text")
-            self.assertEqual((got["to"], got["subject"], got["body"], got["name"]), ("pat@example.com", "Hello", "Body text", "Bitcoin Hashrate Reserve"))
+            self.shop._send_mail("pat@example.com", "Hello", "Body text", "<p>Styled</p>")
+            self.assertEqual((got["to"], got["subject"], got["body"], got["name"], got["html"]),
+                             ("pat@example.com", "Hello", "Body text", "Bitcoin Hashrate Reserve", "<p>Styled</p>"))
             self.shop.set("mail_hook", {"url": f"http://127.0.0.1:{srv.server_address[1]}/exec", "secret": "wrong"})
             with self.assertRaises(RuntimeError):
                 self.shop._send_mail("pat@example.com", "Hello", "Body text")
