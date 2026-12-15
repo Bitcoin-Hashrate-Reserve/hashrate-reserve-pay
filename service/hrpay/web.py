@@ -297,6 +297,9 @@ class AdminHandler(Quiet):
                 elif path == "/settings":
                     back = "/settings"
                     msg = self.save_settings(f)
+                elif path == "/check-outbound":
+                    back = "/settings"
+                    msg = "The outside world sees this service as " + self.outbound_address() + ". It should be your StartTunnel address, not your home address."
                 elif path == "/test":
                     o = self.shop.create_order({k: f.get(k, "") for k in ("model", "qty", "email")} | {
                         "name": "Test order", "line1": "Test", "city": "Test", "postal": "00000",
@@ -481,7 +484,23 @@ class AdminHandler(Quiet):
                    f"<label for='su'>User name (leave empty for a relay that needs none)</label><input id='su' type='text' name='smtp_user' value='{e(smtp.get('user'))}' autocomplete='off'>"
                    f"<label for='sw'>Password</label><input id='sw' type='password' name='smtp_password' autocomplete='new-password' placeholder='{'saved, leave empty to keep' if smtp.get('password') else ''}'>"
                    "<p class='fine'>Leave the mail server empty to send no emails.</p></div><p><button>Save settings</button></p></form>")
+        out.append(f"<form method='post' action='/check-outbound' class='card'><input type='hidden' name='csrf' value='{s['csrf']}'>"
+                   "<h2>Privacy check</h2><p>Shows the address that xbt.live and your mail server see when this service contacts them. "
+                   "Run it after setting Outbound Traffic to StartTunnel in StartOS. It asks api.ipify.org once, and only when you click.</p>"
+                   "<p><button class='quiet'>Check my outbound address</button></p></form>")
         self.page("Settings", "".join(out))
+
+    def outbound_address(self) -> str:
+        """Asks a public address-echo service what address this service's own requests come from."""
+        import urllib.request
+        try:
+            req = urllib.request.Request("https://api.ipify.org", headers={"User-Agent": "hashrate-reserve-pay"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                ip = r.read(64).decode("ascii", "replace").strip()
+            ipaddress.ip_address(ip)
+            return ip
+        except Exception:
+            raise ShopError("check_failed", "The check could not reach the address service. Try again in a minute.") from None
 
     def save_settings(self, f: dict) -> str:
         shop = self.shop
