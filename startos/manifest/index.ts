@@ -5,8 +5,10 @@ export const manifest = setupManifest({
   id: 'hashrate-reserve-pay',
   title: 'Hashrate Reserve Pay',
   license: 'Proprietary',
-  packageRepo: 'https://github.com/Bitcoin-Hashrate-Reserve/hashrate-reserve-pay',
-  upstreamRepo: 'https://github.com/Bitcoin-Hashrate-Reserve/hashrate-reserve-pay',
+  packageRepo:
+    'https://github.com/Bitcoin-Hashrate-Reserve/hashrate-reserve-pay',
+  upstreamRepo:
+    'https://github.com/Bitcoin-Hashrate-Reserve/hashrate-reserve-pay',
   marketingUrl: 'https://hashrate-reserve.shop',
   donationUrl: null,
   description: { short, long },

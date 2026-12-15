@@ -3,7 +3,8 @@ export const short = {
   es_ES: 'Recibe pagos en XBT para la tienda Bitcoin Hashrate Reserve',
   de_DE: 'Nimmt XBT-Zahlungen für den Shop Bitcoin Hashrate Reserve an',
   pl_PL: 'Przyjmuje płatności XBT dla sklepu Bitcoin Hashrate Reserve',
-  fr_FR: 'Reçoit les paiements en XBT pour la boutique Bitcoin Hashrate Reserve',
+  fr_FR:
+    'Reçoit les paiements en XBT pour la boutique Bitcoin Hashrate Reserve',
 }
 
 export const long = {
