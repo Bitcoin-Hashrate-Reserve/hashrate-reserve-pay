@@ -314,6 +314,43 @@ class Safety(Base):
         self.assertEqual([r[f] for f in core.PERSONAL], [None] * len(core.PERSONAL))
         self.assertEqual(r["amount_sats"], 4 * core.SATS)  # bookkeeping fields stay
 
+    def test_email_goes_through_the_script_address_when_one_is_set(self):
+        import http.server
+        got = {}
+
+        class Hook(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                got.update(d)
+                body = json.dumps({"ok": d.get("secret") == got_secret}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Hook)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            script = self.shop.mail_script()
+            got_secret = self.shop.get("mail_hook")["secret"]
+            self.assertIn(got_secret, script)
+            self.assertNotIn("SECRET_GOES_HERE", script)
+            self.assertEqual(self.shop.mail_script(), script)      # the secret stays the same
+            self.assertFalse(self.shop.mail_ready())
+            self.shop.set("mail_hook", {"url": f"http://127.0.0.1:{srv.server_address[1]}/exec", "secret": got_secret})
+            self.assertTrue(self.shop.mail_ready())
+            self.shop._send_mail("pat@example.com", "Hello", "Body text")
+            self.assertEqual((got["to"], got["subject"], got["body"], got["name"]), ("pat@example.com", "Hello", "Body text", "Bitcoin Hashrate Reserve"))
+            self.shop.set("mail_hook", {"url": f"http://127.0.0.1:{srv.server_address[1]}/exec", "secret": "wrong"})
+            with self.assertRaises(RuntimeError):
+                self.shop._send_mail("pat@example.com", "Hello", "Body text")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
     def test_password_hashing(self):
         h = hash_password("correct horse battery")
         self.assertTrue(check_password("correct horse battery", h))
@@ -409,7 +446,8 @@ class Http(Base):
         self.assertEqual(self.shop.stock()["kd-box"]["available"], 7)   # test orders never hold stock
         page = post("/settings", csrf=csrf, **{"peg-kd-box": "1", "peg-hs-box": "400", "lock_minutes": "20", "confirmations": "2",
                     "max_per_order": "2", "retention_days": "60", "reuse_days": "7", "countries": "US, CA",
-                    "site_url": "https://hashrate-reserve.shop", "smtp_host": "", "smtp_port": "465", "smtp_from": "", "smtp_user": ""})
+                    "site_url": "https://hashrate-reserve.shop", "smtp_host": "", "smtp_port": "465", "smtp_from": "", "smtp_user": "",
+                    "hook_url": ""})
         self.assertIn("Saved.", page)
         self.assertEqual(self.shop.get("countries"), ["US", "CA"])
         self.assertEqual(self.shop.status()["models"]["kd-box"]["price_xbt"], "0.01000000")

@@ -76,9 +76,12 @@ class Quiet(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
+        try:
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True  # the browser went away before the answer was sent
 
     def read_body(self) -> bytes:
         try:
@@ -297,6 +300,20 @@ class AdminHandler(Quiet):
                 elif path == "/settings":
                     back = "/settings"
                     msg = self.save_settings(f)
+                elif path == "/test-email":
+                    back = "/settings"
+                    to = f.get("to", "").strip()
+                    if not self.shop.mail_ready():
+                        raise ShopError("no_mail", "No email method is set up yet. Save one first.")
+                    if "@" not in to or len(to) > 254:
+                        raise ShopError("bad", "Enter the address to send the test to.")
+                    try:
+                        self.shop.mailer(to, f"Test email from {self.shop.get('shop_name')}",
+                                         "This is a test of your shop's order emails. If you can read it, they work.\n")
+                        msg = f"Test email sent to {to}. Check the inbox and the spam folder."
+                    except Exception as err:
+                        hint = " The mail ports look blocked from your server. Use the Google Apps Script method instead." if isinstance(err, (TimeoutError, OSError)) and not self.shop.get("mail_hook").get("url") else ""
+                        msg = f"Not done: the email could not be sent ({type(err).__name__}: {str(err)[:160]}).{hint}"
                 elif path == "/check-outbound":
                     back = "/settings"
                     msg = "The outside world sees this service as " + self.outbound_address() + ". It should be your StartTunnel address, not your home address."
@@ -477,13 +494,28 @@ class AdminHandler(Quiet):
         out.append("<div class='card'><h2>Website</h2>"
                    f"<label for='site'>Storefront address</label><input id='site' type='text' name='site_url' value='{e(g('site_url'))}'>"
                    "<p class='fine'>Only this website may place orders, and order emails link to it.</p></div>")
+        hook = g("mail_hook")
         out.append("<div class='card'><h2>Order emails</h2>"
+                   f"<label for='sf'>Your shop email address</label><input id='sf' type='email' name='smtp_from' value='{e(smtp.get('from'))}'>"
+                   "<p class='fine'>Alerts about paid orders are sent to this address.</p>"
+                   "<h2>Method 1: Google Apps Script</h2>"
+                   "<p>Sends through your Google Workspace account over an ordinary secure web request. Use this when your server's provider blocks the mail ports.</p>"
+                   "<ol><li>Signed in to your Workspace account, open script.google.com and start a new project.</li>"
+                   "<li>Delete what is there, paste the script below, and save.</li>"
+                   "<li>Click Deploy, New deployment, type Web app. Set Execute as to Me and Who has access to Anyone. Deploy and approve the permission request.</li>"
+                   "<li>Copy the Web app URL and paste it in the box below.</li></ol>"
+                   f"<label for='ms'>Script to paste</label><textarea id='ms' rows='9' readonly style='width:100%;font-family:ui-monospace,monospace;font-size:.85rem'>{e(self.shop.mail_script())}</textarea>"
+                   f"<label for='hu'>Web app URL</label><input id='hu' type='text' name='hook_url' value='{e(hook.get('url'))}' autocomplete='off' style='width:100%'>"
+                   "<p class='fine'>When this box is filled in, it is used and Method 2 is ignored. The script holds a secret made for your shop, so keep it private.</p>"
+                   "<h2>Method 2: mail server</h2>"
                    f"<label for='sh'>Mail server</label><input id='sh' type='text' name='smtp_host' value='{e(smtp.get('host'))}' placeholder='smtp-relay.gmail.com'>"
                    f"<label for='sp'>Port</label><input id='sp' type='number' name='smtp_port' value='{e(smtp.get('port'))}'>"
-                   f"<label for='sf'>From address</label><input id='sf' type='email' name='smtp_from' value='{e(smtp.get('from'))}'>"
                    f"<label for='su'>User name (leave empty for a relay that needs none)</label><input id='su' type='text' name='smtp_user' value='{e(smtp.get('user'))}' autocomplete='off'>"
                    f"<label for='sw'>Password</label><input id='sw' type='password' name='smtp_password' autocomplete='new-password' placeholder='{'saved, leave empty to keep' if smtp.get('password') else ''}'>"
-                   "<p class='fine'>Leave the mail server empty to send no emails.</p></div><p><button>Save settings</button></p></form>")
+                   "<p class='fine'>Leave both methods empty to send no emails.</p></div><p><button>Save settings</button></p></form>")
+        out.append(f"<form method='post' action='/test-email' class='card'><input type='hidden' name='csrf' value='{s['csrf']}'>"
+                   "<h2>Send a test email</h2><p>Save your settings first. The result shows at the top of this page.</p>"
+                   "<label for='te'>Send to</label><input id='te' type='email' name='to' required> <button class='quiet'>Send test email</button></form>")
         out.append(f"<form method='post' action='/check-outbound' class='card'><input type='hidden' name='csrf' value='{s['csrf']}'>"
                    "<h2>Privacy check</h2><p>Shows the address that xbt.live and your mail server see when this service contacts them. "
                    "Run it after setting Outbound Traffic to StartTunnel in StartOS. It asks api.ipify.org once, and only when you click.</p>"
@@ -532,6 +564,12 @@ class AdminHandler(Quiet):
         if not smtp["user"]:
             smtp["password"] = ""
         shop.set("smtp", smtp)
+        url = f.get("hook_url", "").strip()
+        if url and not (url.startswith("https://script.google.com/macros/s/") and url.endswith("/exec")):
+            raise ShopError("bad", "The Web app URL must start with https://script.google.com/macros/s/ and end with /exec.")
+        hook = dict(shop.get("mail_hook"))
+        hook["url"] = url
+        shop.set("mail_hook", hook)
         if f.get("descriptor", "").strip():
             shop.set_descriptor(f["descriptor"])
             return "Saved, and the new wallet key was imported into the node."

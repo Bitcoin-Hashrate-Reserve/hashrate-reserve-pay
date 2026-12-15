@@ -47,6 +47,7 @@ DEFAULTS = {
     "price_max_age": 300,
     "hourly_order_cap": 30,
     "smtp": {"host": "", "port": 465, "user": "", "password": "", "from": ""},
+    "mail_hook": {"url": "", "secret": ""},
 }
 
 
@@ -201,7 +202,7 @@ class Shop:
         for m in MODELS:
             self.db.execute("INSERT OR IGNORE INTO stock (model, count) VALUES (?, 0)", (m,))
         self.price = PriceFeed(self, price_fetch)
-        self.mailer = mailer or self._smtp_send
+        self.mailer = mailer or self._send_mail
         self.node_error = "not checked yet"
         self.node_ok_at = 0
         self._created = []  # times of recent order creations, for the hourly cap
@@ -565,6 +566,39 @@ class Shop:
 
     # ---- email
 
+    def mail_ready(self) -> bool:
+        cfg = self.get("smtp")
+        return bool(self.get("mail_hook").get("url") or (cfg.get("host") and cfg.get("from")))
+
+    def _send_mail(self, to: str, subject: str, body: str) -> None:
+        """Sends through the Google Apps Script web address when one is set, otherwise through the mail server."""
+        hook = self.get("mail_hook")
+        if hook.get("url"):
+            return self._hook_send(hook, to, subject, body)
+        return self._smtp_send(to, subject, body)
+
+    def _hook_send(self, hook: dict, to: str, subject: str, body: str) -> None:
+        # An ordinary HTTPS request, for servers whose provider blocks the mail ports.
+        data = json.dumps({"secret": hook.get("secret", ""), "to": to, "subject": subject, "body": body,
+                           "name": self.get("shop_name")}).encode()
+        req = urllib.request.Request(hook["url"], data=data, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read(4096)
+        try:
+            ok = json.loads(raw).get("ok")
+        except ValueError:
+            ok = False
+        if not ok:
+            raise RuntimeError("the mail script did not accept the message")
+
+    def mail_script(self) -> str:
+        """The Google Apps Script to paste, with this shop's own secret already in it."""
+        hook = dict(self.get("mail_hook"))
+        if not hook.get("secret"):
+            hook["secret"] = secrets.token_urlsafe(32)
+            self.set("mail_hook", hook)
+        return MAIL_SCRIPT.replace("SECRET_GOES_HERE", hook["secret"])
+
     def _smtp_send(self, to: str, subject: str, body: str) -> None:
         cfg = self.get("smtp")
         if not cfg.get("host") or not cfg.get("from"):
@@ -626,6 +660,26 @@ class Shop:
         self._send_async(to, f"{self.get('shop_name')}: {what.lower()}",
                          f"{what}.\n\nOrder {o['id']}: {o['qty']} x {MODELS.get(o['model'], o['model'])}, "
                          f"{fmt_xbt(o['amount_sats'])} XBT.\nOpen the admin screen for details.\n")
+
+
+MAIL_SCRIPT = """// Hashrate Reserve order emails. Paste this whole script into a new Google Apps Script project.
+var SECRET = 'SECRET_GOES_HERE';
+
+function doPost(e) {
+  try {
+    var d = JSON.parse(e.postData.contents);
+    if (d.secret !== SECRET) return answer(false);
+    GmailApp.sendEmail(d.to, d.subject, d.body, { name: d.name });
+    return answer(true);
+  } catch (err) {
+    return answer(false);
+  }
+}
+
+function answer(ok) {
+  return ContentService.createTextOutput(JSON.stringify({ ok: ok })).setMimeType(ContentService.MimeType.JSON);
+}
+"""
 
 
 # ------------------------------------------------------------------------------------- admin password
