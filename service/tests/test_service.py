@@ -491,6 +491,55 @@ class Safety(Base):
             srv.shutdown()
             srv.server_close()
 
+    def test_a_failed_email_is_kept_and_tried_again(self):
+        fails = {"left": 2}
+        sent = []
+
+        def flaky(to, subject, body, html=""):
+            if fails["left"]:
+                fails["left"] -= 1
+                raise TimeoutError("timed out")
+            sent.append((to, subject))
+
+        self.shop.mailer = flaky
+        v = self.order()
+        oid = self.row(v)["id"]
+        for _ in range(200):
+            if self.shop.mail_log(oid) and self.shop.mail_log(oid)[0]["attempts"]:
+                break
+            time.sleep(0.01)
+        m = self.shop.mail_log(oid)[0]
+        self.assertEqual((m["kind"], m["attempts"], m["sent_at"], m["error"]), ("created", 1, None, "the mail service did not answer in time"))
+        self.assertEqual(self.shop.summary()["mail_retrying"], 1)
+        self.assertEqual(self.shop.flush_mail(), 0)               # not due yet: no hammering
+        self.assertEqual(self.shop.mail_log(oid)[0]["attempts"], 1)
+        self.shop.db.execute("UPDATE outbox SET next_try = 0")
+        self.assertEqual(self.shop.flush_mail(), 0)               # second try fails too
+        self.shop.db.execute("UPDATE outbox SET next_try = 0")
+        self.assertEqual(self.shop.flush_mail(), 1)               # third try goes out
+        m = self.shop.mail_log(oid)[0]
+        self.assertEqual((m["attempts"], m["error"], bool(m["sent_at"])), (3, "", True))
+        self.assertEqual(sent, [("pat@example.com", sent[0][1])])
+        self.assertEqual(self.shop.flush_mail(), 0)               # and is never sent twice
+        self.assertEqual(len(sent), 1)
+        row = self.shop.db.execute("SELECT to_addr, body, html FROM outbox").fetchone()
+        self.assertEqual(tuple(row), (None, None, None))          # nothing personal is kept once it is sent
+        self.assertEqual(self.shop.summary()["mail_retrying"], 0)
+
+    def test_an_email_that_never_goes_out_is_given_up_and_shown(self):
+        def dead(to, subject, body, html=""):
+            raise RuntimeError("the mail script did not accept the message")
+        self.shop.mailer = dead
+        oid = self.row(self.order())["id"]
+        for _ in range(len(core.MAIL_RETRY) + 3):
+            time.sleep(0.02)
+            self.shop.db.execute("UPDATE outbox SET next_try = 0 WHERE next_try IS NOT NULL")
+            self.shop.flush_mail()
+        m = self.shop.mail_log(oid)[0]
+        self.assertEqual((m["attempts"], m["next_try"], m["sent_at"]), (len(core.MAIL_RETRY) + 1, None, None))
+        self.assertIn("did not accept", m["error"])
+        self.assertEqual(self.shop.summary()["mail_failed"], 1)
+
     def test_password_hashing(self):
         h = hash_password("correct horse battery")
         self.assertTrue(check_password("correct horse battery", h))

@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import smtplib
+import socket
 import sqlite3
 import ssl
 import threading
@@ -190,6 +191,10 @@ CREATE TABLE IF NOT EXISTS orders (
   paid_at INTEGER, shipped_at INTEGER, closed_at INTEGER, tracking TEXT NOT NULL DEFAULT '',
   note TEXT NOT NULL DEFAULT '', purged INTEGER NOT NULL DEFAULT 0, test INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS orders_state ON orders (state);
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY, order_id INTEGER, kind TEXT NOT NULL DEFAULT '', to_addr TEXT, subject TEXT, body TEXT, html TEXT,
+    created INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_try INTEGER, sent_at INTEGER, error TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS units (
   id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, model TEXT NOT NULL, price_usd REAL NOT NULL,
   status TEXT NOT NULL DEFAULT 'draft', hashrate TEXT NOT NULL DEFAULT '', hw_errors TEXT NOT NULL DEFAULT '',
@@ -242,20 +247,64 @@ EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,24}$")
 LIMITS = {"name": 100, "line1": 120, "line2": 120, "city": 80, "region": 80, "postal": 20, "email": 254, "refund_address": 100}
 
 
+class _Rows:
+    """The finished result of one statement, already read in full."""
+
+    def __init__(self, rows, rowcount, lastrowid):
+        self._rows, self._at, self.rowcount, self.lastrowid = rows, 0, rowcount, lastrowid
+
+    def fetchone(self):
+        if self._at >= len(self._rows):
+            return None
+        self._at += 1
+        return self._rows[self._at - 1]
+
+    def fetchall(self):
+        rest, self._at = self._rows[self._at:], len(self._rows)
+        return rest
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+
+class Db:
+    """One database connection shared by the web threads, the payment watcher and the email sender.
+    Every statement runs and is read to the end under one lock, so two threads can never be inside it at once."""
+
+    def __init__(self, path: str, lock):
+        self._conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._lock = lock
+
+    def execute(self, sql: str, args=()):
+        with self._lock:
+            cur = self._conn.execute(sql, args)
+            rows = cur.fetchall() if cur.description else []
+            return _Rows(rows, cur.rowcount, cur.lastrowid)
+
+    def executescript(self, sql: str) -> None:
+        with self._lock:
+            self._conn.executescript(sql)
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+
 class Shop:
     def __init__(self, data_dir: str, rpc: NodeRpc, price_fetch=None, mailer=None):
         os.makedirs(data_dir, exist_ok=True)
         self.data_dir = data_dir
         self.rpc = rpc
-        self.db = sqlite3.connect(os.path.join(data_dir, "shop.db"), check_same_thread=False, isolation_level=None)
-        self.db.row_factory = sqlite3.Row
-        self.db.executescript(SCHEMA)
         self.lock = threading.RLock()
+        self.db = Db(os.path.join(data_dir, "shop.db"), self.lock)
+        self.db.executescript(SCHEMA)
         self._migrate()
         self.photo_dir = os.path.join(data_dir, "photos")
         os.makedirs(self.photo_dir, exist_ok=True)
         self.price = PriceFeed(self, price_fetch)
         self.mailer = mailer or self._send_mail
+        self._mail_busy = threading.Lock()
         self.node_error = "not checked yet"
         self.node_ok_at = 0
         self._created = []  # times of recent order creations, for the hourly cap
@@ -746,6 +795,8 @@ class Shop:
             f"UPDATE orders SET {sets}, purged = 1 WHERE purged = 0 AND ("
             "(state = 'shipped' AND shipped_at < ?) OR (state IN ('expired', 'cancelled', 'refunded') AND closed_at < ?))",
             (t - keep, t - 7 * 86400))
+        # Finished and abandoned emails are forgotten on the same schedule.
+        self.db.execute("DELETE FROM outbox WHERE created < ? AND (sent_at IS NOT NULL OR next_try IS NULL)", (t - keep,))
         return cur.rowcount
 
     def summary(self) -> dict:
@@ -753,7 +804,9 @@ class Shop:
         return {"node_error": self.node_error if now() - self.node_ok_at > 180 else "", "reason": self.open_reason(),
                 "to_ship": count("state = 'paid' AND test = 0"), "attention": count("state = 'attention'"),
                 "waiting": count("state IN ('waiting', 'seen')"),
-                "for_sale": self.db.execute("SELECT COUNT(*) AS n FROM units WHERE status = 'for_sale'").fetchone()["n"]}
+                "for_sale": self.db.execute("SELECT COUNT(*) AS n FROM units WHERE status = 'for_sale'").fetchone()["n"],
+                "mail_retrying": self.db.execute("SELECT COUNT(*) AS n FROM outbox WHERE sent_at IS NULL AND next_try IS NOT NULL AND attempts > 0").fetchone()["n"],
+                "mail_failed": self.db.execute("SELECT COUNT(*) AS n FROM outbox WHERE sent_at IS NULL AND next_try IS NULL").fetchone()["n"]}
 
     # ---- email
 
@@ -816,13 +869,63 @@ class Shop:
                 server.login(cfg["user"], cfg.get("password", ""))
             server.send_message(msg)
 
-    def _send_async(self, to: str, subject: str, body: str, html: str = "") -> None:
+    def _send_async(self, to: str, subject: str, body: str, html: str = "", order_id=None, kind: str = "") -> None:
+        """Puts an email in the outbox and starts sending. An email that fails is tried again later, so one bad
+        moment at the mail service cannot lose it."""
+        if self.mailer == self._send_mail and not self.mail_ready():
+            return
+        with self.lock:
+            self.db.execute("INSERT INTO outbox (order_id, kind, to_addr, subject, body, html, created, next_try) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            (order_id, kind, to, subject, body, html, now(), now()))
+        self.flush_mail_async()
+
+    def flush_mail_async(self) -> None:
         def run():
             try:
-                self.mailer(to, subject, body, html)
-            except Exception as e:  # mail trouble must never stop an order
-                print(f"email not sent: {type(e).__name__}", flush=True)
+                self.flush_mail()
+            except sqlite3.Error:  # the service is shutting down
+                pass
         threading.Thread(target=run, daemon=True).start()
+
+    def flush_mail(self) -> int:
+        """Sends every email that is due. Only one sender runs at a time. Returns how many went out."""
+        if not self._mail_busy.acquire(blocking=False):
+            return 0
+        sent = 0
+        try:
+            tried = set()
+            while True:
+                with self.lock:
+                    rows = self.db.execute("SELECT * FROM outbox WHERE sent_at IS NULL AND next_try IS NOT NULL AND next_try <= ? ORDER BY id", (now(),)).fetchall()
+                    m = next((r for r in rows if r["id"] not in tried), None)
+                if not m:
+                    return sent
+                tried.add(m["id"])
+                try:
+                    self.mailer(m["to_addr"], m["subject"], m["body"], m["html"] or "")
+                    error = ""
+                except Exception as e:  # mail trouble must never stop an order
+                    error = mail_error(e)
+                with self.lock:
+                    if not error:
+                        sent += 1
+                        # The text is dropped once it is on its way: only the fact that it was sent is kept.
+                        self.db.execute("UPDATE outbox SET sent_at = ?, attempts = attempts + 1, error = '', to_addr = NULL, body = NULL, html = NULL WHERE id = ?",
+                                        (now(), m["id"]))
+                    else:
+                        n = m["attempts"] + 1
+                        again = now() + MAIL_RETRY[n - 1] if n <= len(MAIL_RETRY) else None
+                        if again is None:
+                            self.db.execute("UPDATE outbox SET attempts = ?, next_try = NULL, error = ?, to_addr = NULL, body = NULL, html = NULL WHERE id = ?",
+                                            (n, error, m["id"]))
+                        else:
+                            self.db.execute("UPDATE outbox SET attempts = ?, next_try = ?, error = ? WHERE id = ?", (n, again, error, m["id"]))
+                        print(f"email not sent (try {n}): {error}" + ("" if again else ", giving up"), flush=True)
+        finally:
+            self._mail_busy.release()
+
+    def mail_log(self, order_id: int) -> list:
+        return self.db.execute("SELECT id, kind, created, attempts, next_try, sent_at, error FROM outbox WHERE order_id = ? ORDER BY id", (order_id,)).fetchall()
 
     def send_order_email(self, o, kind: str) -> None:
         if not o or not o["email"]:
@@ -843,7 +946,7 @@ class Shop:
             body = f"Your order is on its way.\n\nItem: {item}\nTracking: {o['tracking'] or 'not provided'}\n\nOrder status:\n{link}\n"
         else:
             return
-        self._send_async(o["email"], subject, body, self.order_email_html(o, kind, link))
+        self._send_async(o["email"], subject, body, self.order_email_html(o, kind, link), order_id=o["id"], kind=kind)
 
     def order_email_html(self, o, kind: str, link: str) -> str:
         """The same message, styled like the order page. Plain tables and inline styles, as email programs need."""
@@ -918,7 +1021,22 @@ class Shop:
         what = "A paid order is ready to ship" if kind == "paid" else f"An order needs attention ({o['reason']})"
         self._send_async(to, f"{self.get('shop_name')}: {what.lower()}",
                          f"{what}.\n\nOrder {o['id']}: {item_text(o)}, "
-                         f"{fmt_xbt(o['amount_sats'])} XBT.\nOpen the admin screen for details.\n")
+                         f"{fmt_xbt(o['amount_sats'])} XBT.\nOpen the admin screen for details.\n", order_id=o["id"], kind="owner")
+
+
+# Seconds to wait before each further try of an email that failed: about a day in all, then it is given up.
+MAIL_RETRY = [20, 60, 180, 600, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600]
+
+
+def mail_error(e: Exception) -> str:
+    """A short, safe description of why an email failed. Never includes the script address or its secret."""
+    if isinstance(e, urllib.error.HTTPError):
+        return f"the mail service answered HTTP {e.code}"
+    if isinstance(e, (TimeoutError, socket.timeout)):
+        return "the mail service did not answer in time"
+    if isinstance(e, urllib.error.URLError):
+        return f"the mail service could not be reached ({type(e.reason).__name__})"
+    return f"{type(e).__name__}: {str(e)[:120]}"
 
 
 MAIL_SCRIPT = """// Hashrate Reserve order emails. Paste this whole script into a new Google Apps Script project.

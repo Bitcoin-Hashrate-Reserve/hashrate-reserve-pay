@@ -33,3 +33,7 @@ Every machine is listed as its own unit, under **Units** in Admin.
 - **Photos:** up to 8 per unit. They are shrunk in your browser before upload and any location data inside them is removed. The first photo is the one on the unit's card.
 - **Status:** Draft is hidden from the website. For sale is listed. A unit turns to Sold by itself when its order is paid. If you cancel or refund a paid order, the unit goes back to Draft so you decide whether to list it again.
 - One unit per order. While a buyer is paying for a unit, the website shows it as Reserved.
+
+## Order emails
+
+Every order email goes into an outbox first. If the mail service does not accept it, the service tries again by itself: after 20 seconds, 1 minute, 3 minutes, 10 minutes, and then at longer gaps for about a day. Open an order in Admin to see its **Emails** table: each email shows Sent, Not sent yet (with the reason and the next try), or Not sent (given up). The Orders screen shows a line when any email is waiting or has been given up. The text of an email is deleted from the outbox as soon as it is sent.

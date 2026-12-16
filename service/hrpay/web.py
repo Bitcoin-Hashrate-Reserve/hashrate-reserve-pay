@@ -481,6 +481,8 @@ class AdminHandler(Quiet):
                  "node_unavailable": "Closed: the node is not answering", "price_unavailable": "Closed: the XBT price is unavailable"}
         state = words.get(sm["reason"], sm["reason"])
         out = [self.banner(msg), f"<h1>Orders</h1><p class='{'ok' if not sm['reason'] else 'bad'}'><b>{e(state)}</b>"]
+        if sm["mail_retrying"] or sm["mail_failed"]:
+            out.append(f"<br>Email: {sm['mail_retrying']} waiting to be tried again, {sm['mail_failed']} given up. Open the order to see which.")
         if sm["node_error"]:
             out.append(f"<br>Node: {e(sm['node_error'])}")
         try:
@@ -532,6 +534,21 @@ class AdminHandler(Quiet):
                f"<tr><th>Ship to</th><td>{addr}</td></tr><tr><th>Email</th><td>{e(o['email'])}</td></tr>",
                f"<tr><th>Refund address</th><td><code>{e(o['refund_address'])}</code></td></tr>",
                f"<tr><th>Buyer's link</th><td><code>{e(self.shop.get('site_url'))}/order/?id={e(o['token'])}</code></td></tr></table>"]
+        log = self.shop.mail_log(o["id"])
+        if log:
+            names = {"created": "Payment details", "paid": "Payment received", "shipped": "Shipped", "owner": "Notice to you"}
+            out.append("<h2>Emails</h2><table><tr><th>Email</th><th>Status</th></tr>")
+            for m in log:
+                if m["sent_at"]:
+                    status = f"Sent {when(m['sent_at'])}" + (f", on try {m['attempts']}" if m["attempts"] > 1 else "")
+                elif m["next_try"] is None:
+                    status = f"<b>Not sent.</b> Gave up after {m['attempts']} tries: {e(m['error'])}. Use Send the email again below."
+                elif m["attempts"]:
+                    status = f"<b>Not sent yet.</b> Try {m['attempts']} failed: {e(m['error'])}. Next try {when(m['next_try'])}."
+                else:
+                    status = "Sending now"
+                out.append(f"<tr><td>{names.get(m['kind'], e(m['kind']))}</td><td>{status}</td></tr>")
+            out.append("</table>")
         if o["state"] == "paid":
             out.append(f"<form method='post' action='/order/{o['id']}/ship' class='card'>{c}<label for='t'>Tracking number</label>"
                        "<input id='t' type='text' name='tracking'> <button>Mark shipped and email the buyer</button></form>")
@@ -749,6 +766,7 @@ def watcher(shop: Shop, stop: threading.Event, every: float = 15):
     last_purge = 0.0
     while not stop.is_set():
         try:
+            shop.flush_mail_async()
             shop.tick()
             if time.time() - last_purge > 3600:
                 shop.purge_personal()
