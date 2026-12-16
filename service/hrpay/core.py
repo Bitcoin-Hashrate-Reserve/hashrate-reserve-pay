@@ -62,6 +62,12 @@ class ShopError(Exception):
         self.status = status
 
 
+def item_text(o) -> str:
+    """How an order's machine is named to the buyer and the owner."""
+    name = MODELS.get(o["model"], o["model"])
+    return f"{name}, unit {o['unit_code']}" if o["unit_code"] else f"{o['qty']} x {name}"
+
+
 def now() -> int:
     return int(time.time())
 
@@ -184,7 +190,52 @@ CREATE TABLE IF NOT EXISTS orders (
   paid_at INTEGER, shipped_at INTEGER, closed_at INTEGER, tracking TEXT NOT NULL DEFAULT '',
   note TEXT NOT NULL DEFAULT '', purged INTEGER NOT NULL DEFAULT 0, test INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS orders_state ON orders (state);
+CREATE TABLE IF NOT EXISTS units (
+  id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, model TEXT NOT NULL, price_usd REAL NOT NULL,
+  status TEXT NOT NULL DEFAULT 'draft', hashrate TEXT NOT NULL DEFAULT '', hw_errors TEXT NOT NULL DEFAULT '',
+  noise TEXT NOT NULL DEFAULT '', cosmetic TEXT NOT NULL DEFAULT '', cleaned INTEGER NOT NULL DEFAULT 0,
+  extra TEXT NOT NULL DEFAULT '[]', photos TEXT NOT NULL DEFAULT '[]', created INTEGER NOT NULL, sold_at INTEGER);
 """
+
+UNIT_PREFIX = {"kd-box": "KD", "hs-box": "HS"}
+UNIT_STATES = ("draft", "for_sale", "sold")
+UNIT_TEXT = {"hashrate": 60, "hw_errors": 60, "noise": 60, "cosmetic": 200}
+MAX_PHOTOS = 8
+MAX_PHOTO_BYTES = 2 * 1024 * 1024
+# Orders that keep a unit off the shelf while the buyer pays.
+HOLDING = "(state IN ('waiting', 'seen') OR (state = 'attention' AND reason = 'underpaid'))"
+
+
+def clean_jpeg(data: bytes) -> bytes:
+    """Checks that the bytes are a JPEG and removes everything a camera adds about itself.
+
+    Phone photos carry the place they were taken. Every block that can hold that (EXIF, XMP and other
+    application blocks, and comments) is dropped here, so a photo can never give a location away.
+    """
+    bad = ShopError("bad_photo", "That file is not a JPEG photo the shop can use.")
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        raise bad
+    out = bytearray(b"\xff\xd8")
+    i = 2
+    while True:
+        if i + 4 > len(data) or data[i] != 0xFF:
+            raise bad
+        while i + 1 < len(data) and data[i + 1] == 0xFF:  # padding
+            i += 1
+        marker = data[i + 1]
+        if marker == 0xDA:  # the picture itself starts here: keep the rest as it is
+            out += data[i:]
+            return bytes(out)
+        if marker in (0x01, 0xD8) or 0xD0 <= marker <= 0xD7:
+            out += data[i:i + 2]
+            i += 2
+            continue
+        size = int.from_bytes(data[i + 2:i + 4], "big")
+        if size < 2 or i + 2 + size > len(data):
+            raise bad
+        if not (0xE1 <= marker <= 0xEF or marker == 0xFE):  # keep all but APP1 to APP15 and comments
+            out += data[i:i + 2 + size]
+        i += 2 + size
 
 PERSONAL = ("name", "line1", "line2", "city", "region", "postal", "country", "email", "refund_address")
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,24}$")
@@ -200,8 +251,9 @@ class Shop:
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
         self.lock = threading.RLock()
-        for m in MODELS:
-            self.db.execute("INSERT OR IGNORE INTO stock (model, count) VALUES (?, 0)", (m,))
+        self._migrate()
+        self.photo_dir = os.path.join(data_dir, "photos")
+        os.makedirs(self.photo_dir, exist_ok=True)
         self.price = PriceFeed(self, price_fetch)
         self.mailer = mailer or self._send_mail
         self.node_error = "not checked yet"
@@ -220,21 +272,157 @@ class Shop:
         self.db.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                         (key, json.dumps(value)))
 
-    def stock(self) -> dict:
-        """Units on hand and units free to sell (on hand minus those held by open orders)."""
-        with self.lock:
-            out = {}
-            for r in self.db.execute("SELECT model, count FROM stock"):
-                held = self.db.execute(
-                    "SELECT COALESCE(SUM(qty), 0) AS q FROM orders WHERE model = ? AND test = 0 AND "
-                    "(state IN ('waiting', 'seen') OR (state = 'attention' AND reason = 'underpaid'))", (r["model"],)).fetchone()["q"]
-                out[r["model"]] = {"on_hand": r["count"], "available": max(0, r["count"] - held)}
-            return out
+    def _migrate(self) -> None:
+        """Brings a database made by an earlier version up to date."""
+        have = {r["name"] for r in self.db.execute("PRAGMA table_info(orders)")}
+        if "unit_id" not in have:
+            self.db.execute("ALTER TABLE orders ADD COLUMN unit_id INTEGER")
+            self.db.execute("ALTER TABLE orders ADD COLUMN unit_code TEXT NOT NULL DEFAULT ''")
 
-    def set_stock(self, model: str, count: int) -> None:
-        if model not in MODELS or not 0 <= count <= 10000:
-            raise ShopError("bad_stock", "Stock must be a number from 0 to 10000.")
-        self.db.execute("UPDATE stock SET count = ? WHERE model = ?", (count, model))
+    # ---- units: each machine for sale is its own listing
+
+    def units(self, where: str = "1", args: tuple = ()) -> list:
+        return self.db.execute(f"SELECT * FROM units WHERE {where} ORDER BY model DESC, id", args).fetchall()
+
+    def unit_by_id(self, uid: int):
+        return self.db.execute("SELECT * FROM units WHERE id = ?", (uid,)).fetchone()
+
+    def unit_by_code(self, code):
+        if not isinstance(code, str) or not re.fullmatch(r"[A-Z]{2}-\d{3,5}", code):
+            return None
+        return self.db.execute("SELECT * FROM units WHERE code = ?", (code,)).fetchone()
+
+    def unit_held(self, uid: int) -> bool:
+        """True while a buyer's open order is keeping this unit off the shelf."""
+        return bool(self.db.execute(f"SELECT 1 FROM orders WHERE unit_id = ? AND test = 0 AND {HOLDING} LIMIT 1", (uid,)).fetchone())
+
+    def add_unit(self, model: str, price_usd) -> int:
+        if model not in MODELS:
+            raise ShopError("bad_model", "Choose KD-Box or HS-Box.")
+        price = self._price(price_usd)
+        with self.lock:
+            prefix = UNIT_PREFIX[model]
+            n = self.db.execute("SELECT COUNT(*) AS n FROM units WHERE model = ?", (model,)).fetchone()["n"] + 1
+            while self.db.execute("SELECT 1 FROM units WHERE code = ?", (f"{prefix}-{n:03d}",)).fetchone():
+                n += 1
+            cur = self.db.execute("INSERT INTO units (code, model, price_usd, created) VALUES (?, ?, ?, ?)",
+                                  (f"{prefix}-{n:03d}", model, price, now()))
+            return cur.lastrowid
+
+    @staticmethod
+    def _price(value) -> float:
+        try:
+            price = round(float(value), 2)
+        except (TypeError, ValueError):
+            price = 0
+        if not 0 < price <= 1_000_000:
+            raise ShopError("bad_price", "The price must be more than zero.")
+        return price
+
+    def update_unit(self, uid: int, data: dict) -> None:
+        u = self.unit_by_id(uid)
+        if not u:
+            raise ShopError("no_unit", "No such unit.")
+        cols = {"price_usd": self._price(data.get("price_usd", u["price_usd"]))}
+        status = data.get("status", u["status"])
+        if status not in UNIT_STATES:
+            raise ShopError("bad_status", "Choose Draft, For sale or Sold.")
+        cols["status"] = status
+        cols["sold_at"] = u["sold_at"] or now() if status == "sold" else None
+        for f, limit in UNIT_TEXT.items():
+            v = " ".join(str(data.get(f, u[f]) or "").split())
+            if len(v) > limit:
+                raise ShopError("too_long", f"The {f.replace('_', ' ')} is too long.")
+            cols[f] = v
+        cols["cleaned"] = 1 if data.get("cleaned", u["cleaned"]) in (1, True, "1", "on", "yes") else 0
+        if "extra" in data:
+            extra = []
+            for line in str(data["extra"]).splitlines():
+                label, sep, value = line.partition(":")
+                label, value = " ".join(label.split()), " ".join(value.split())
+                if not line.strip():
+                    continue
+                if not sep or not label or not value:
+                    raise ShopError("bad_extra", "Write each extra detail on its own line as Label: value.")
+                if len(label) > 40 or len(value) > 200:
+                    raise ShopError("too_long", "An extra detail is too long.")
+                extra.append([label, value])
+            if len(extra) > 20:
+                raise ShopError("too_many", "A unit can have up to 20 extra details.")
+            cols["extra"] = json.dumps(extra)
+        sets = ", ".join(f"{k} = ?" for k in cols)
+        self.db.execute(f"UPDATE units SET {sets} WHERE id = ?", (*cols.values(), uid))
+
+    def delete_unit(self, uid: int) -> None:
+        with self.lock:
+            if self.db.execute("SELECT 1 FROM orders WHERE unit_id = ? AND test = 0 LIMIT 1", (uid,)).fetchone():
+                raise ShopError("has_orders", "This unit has an order, so it cannot be deleted. Set it to Draft instead.")
+            u = self.unit_by_id(uid)
+            if not u:
+                return
+            for name in json.loads(u["photos"]):
+                self._remove_photo_file(name)
+            self.db.execute("DELETE FROM units WHERE id = ?", (uid,))
+
+    # ---- unit photos
+
+    def add_photo(self, uid: int, data: bytes) -> str:
+        if len(data) > MAX_PHOTO_BYTES:
+            raise ShopError("photo_too_big", "That photo is too large.", 413)
+        clean = clean_jpeg(data)
+        with self.lock:
+            u = self.unit_by_id(uid)
+            if not u:
+                raise ShopError("no_unit", "No such unit.")
+            names = json.loads(u["photos"])
+            if len(names) >= MAX_PHOTOS:
+                raise ShopError("too_many", f"A unit can have up to {MAX_PHOTOS} photos.")
+            name = secrets.token_hex(12) + ".jpg"
+            with open(os.path.join(self.photo_dir, name), "wb") as f:
+                f.write(clean)
+            names.append(name)
+            self.db.execute("UPDATE units SET photos = ? WHERE id = ?", (json.dumps(names), uid))
+            return name
+
+    def _remove_photo_file(self, name: str) -> None:
+        try:
+            os.remove(os.path.join(self.photo_dir, name))
+        except OSError:
+            pass
+
+    def change_photos(self, uid: int, name: str, action: str) -> None:
+        """action is "delete" or "first" (make this the photo shown on the card)."""
+        with self.lock:
+            u = self.unit_by_id(uid)
+            names = json.loads(u["photos"]) if u else []
+            if name not in names:
+                raise ShopError("no_photo", "No such photo.")
+            names.remove(name)
+            if action == "first":
+                names.insert(0, name)
+            else:
+                self._remove_photo_file(name)
+            self.db.execute("UPDATE units SET photos = ? WHERE id = ?", (json.dumps(names), uid))
+
+    def photo_path(self, name: str):
+        """The file for a photo name, or None. Names are checked so nothing else on disk can be asked for."""
+        if not isinstance(name, str) or not re.fullmatch(r"[0-9a-f]{24}\.jpg", name):
+            return None
+        path = os.path.join(self.photo_dir, name)
+        return path if os.path.isfile(path) else None
+
+    def unit_public(self, u, usd: float | None) -> dict:
+        """What the storefront shows for one unit. No USD price."""
+        out = {
+            "code": u["code"], "model": u["model"], "model_name": MODELS[u["model"]],
+            "state": "reserved" if self.unit_held(u["id"]) else "available",
+            "hashrate": u["hashrate"], "hw_errors": u["hw_errors"], "noise": u["noise"], "cosmetic": u["cosmetic"],
+            "cleaned": bool(u["cleaned"]), "extra": json.loads(u["extra"]),
+            "photos": [f"/v1/photos/{n}" for n in json.loads(u["photos"])],
+        }
+        if usd:
+            out["price_xbt"] = fmt_xbt(math.ceil(u["price_usd"] / usd * SATS))
+        return out
 
     # ---- node and wallet
 
@@ -316,24 +504,25 @@ class Shop:
             return "price_unavailable"
         return ""
 
-    def quote_sats(self, model: str, qty: int = 1) -> tuple[int, float, float]:
-        usd = self.price.usd()
-        peg = float(self.get("peg_usd")[model])
-        return math.ceil(peg * qty / usd * SATS), usd, peg
-
     def status(self) -> dict:
         reason = self.open_reason()
-        st = self.stock()
+        usd = None
+        if not reason:
+            try:
+                usd = self.price.usd()
+            except ShopError:
+                pass
+        units = [self.unit_public(u, usd) for u in self.units("status = 'for_sale'")]
+        # Kept for the earlier storefront: a count and a lowest price for each model.
         models = {}
         for m, title in MODELS.items():
-            entry = {"name": title, "available": st[m]["available"]}
-            if not reason:
-                try:
-                    entry["price_xbt"] = fmt_xbt(self.quote_sats(m)[0])
-                except ShopError:
-                    pass
+            mine = [u for u in units if u["model"] == m and u["state"] == "available"]
+            entry = {"name": title, "available": len(mine)}
+            prices = sorted(u["price_xbt"] for u in mine if u.get("price_xbt"))
+            if prices:
+                entry["price_xbt"] = prices[0]
             models[m] = entry
-        return {"open": not reason, "reason": reason, "models": models, "max_per_order": int(self.get("max_per_order")),
+        return {"open": not reason, "reason": reason, "units": units, "models": models, "max_per_order": 1,
                 "countries": self.get("countries"), "lock_minutes": int(self.get("lock_minutes"))}
 
     # ---- orders
@@ -343,15 +532,10 @@ class Shop:
             raise ShopError("bad_request", "The order could not be read.")
         if data.get("website"):  # a field real buyers never see or fill
             raise ShopError("bad_request", "The order could not be read.")
-        model = data.get("model")
-        if model not in MODELS:
-            raise ShopError("bad_model", "Choose a machine.")
-        try:
-            qty = int(data.get("qty", 1))
-        except (TypeError, ValueError):
-            qty = 0
-        if not 1 <= qty <= int(self.get("max_per_order")):
-            raise ShopError("bad_qty", f"Order between 1 and {self.get('max_per_order')} machines.")
+        unit = self.unit_by_code(data.get("unit"))
+        if not unit or (unit["status"] != "for_sale" and not test):
+            raise ShopError("no_unit", "That machine is no longer for sale.", 409)
+        model, qty = unit["model"], 1
         clean = {}
         for f, limit in LIMITS.items():
             v = data.get(f) or ""
@@ -386,18 +570,21 @@ class Shop:
             self._created = [t for t in self._created if t > cutoff]
             if not test and len(self._created) >= int(self.get("hourly_order_cap")):
                 raise ShopError("busy", "The shop is busy. Try again in a little while.", 429)
-            if not test and self.stock()[model]["available"] < qty:
-                raise ShopError("sold_out", "That machine just sold out.", 409)
-            sats, usd, peg = self.quote_sats(model, qty)
+            unit = self.unit_by_id(unit["id"])  # read again now that nothing else can change it
+            if not test and (not unit or unit["status"] != "for_sale" or self.unit_held(unit["id"])):
+                raise ShopError("sold_out", "Someone else is buying that machine right now.", 409)
+            usd = self.price.usd()
+            peg = float(unit["price_usd"])
+            sats = math.ceil(peg / usd * SATS)
             token = secrets.token_urlsafe(24)
             t = now()
             cur = self.db.execute(
                 "INSERT INTO orders (token, created, expires, state, model, qty, amount_sats, rate_usd, peg_usd, address, "
-                "name, line1, line2, city, region, postal, country, email, refund_address, test) "
-                "VALUES (?, ?, ?, 'waiting', ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (token, t, t + int(self.get("lock_minutes")) * 60, model, qty, sats, usd, peg * qty,
+                "name, line1, line2, city, region, postal, country, email, refund_address, test, unit_id, unit_code) "
+                "VALUES (?, ?, ?, 'waiting', ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (token, t, t + int(self.get("lock_minutes")) * 60, model, qty, sats, usd, peg,
                  clean["name"], clean["line1"], clean["line2"], clean["city"], clean["region"], clean["postal"],
-                 clean["country"], clean["email"], clean["refund_address"], 1 if test else 0))
+                 clean["country"], clean["email"], clean["refund_address"], 1 if test else 0, unit["id"], unit["code"]))
             oid = cur.lastrowid
             try:
                 addr = self._take_address(oid)
@@ -422,7 +609,7 @@ class Shop:
         """What a buyer holding the private link may see. No name, address or email."""
         return {
             "token": o["token"], "state": o["state"], "reason": o["reason"] if o["state"] == "attention" else "",
-            "model": o["model"], "model_name": MODELS.get(o["model"], o["model"]), "qty": o["qty"],
+            "model": o["model"], "model_name": MODELS.get(o["model"], o["model"]), "qty": o["qty"], "unit": o["unit_code"],
             "amount_xbt": fmt_xbt(o["amount_sats"]), "address": o["address"], "created": o["created"],
             "expires": o["expires"], "received_xbt": fmt_xbt(o["seen_sats"]), "confirmations": o["confirmations"],
             "confirmations_needed": int(self.get("confirmations")), "tracking": o["tracking"], "now": now(),
@@ -487,7 +674,7 @@ class Shop:
                     continue
                 if conf_sats >= o["amount_sats"]:
                     if not o["test"]:
-                        self.db.execute("UPDATE stock SET count = MAX(0, count - ?) WHERE model = ?", (o["qty"], o["model"]))
+                        self.db.execute("UPDATE units SET status = 'sold', sold_at = ? WHERE id = ?", (t, o["unit_id"]))
                     note = o["note"]
                     if conf_sats > o["amount_sats"]:
                         note = (note + " " if note else "") + f"Overpaid by {fmt_xbt(conf_sats - o['amount_sats'])} XBT."
@@ -531,7 +718,8 @@ class Shop:
             raise ShopError("bad_state", "That order cannot be cancelled.")
         with self.lock:
             if o["state"] == "paid" and not o["test"]:
-                self.db.execute("UPDATE stock SET count = count + ? WHERE model = ?", (o["qty"], o["model"]))
+                # The unit comes off Sold, as a draft, so the owner decides whether to list it again.
+                self.db.execute("UPDATE units SET status = 'draft', sold_at = NULL WHERE id = ?", (o["unit_id"],))
             self._set_state(o, "cancelled", "", closed_at=now())
             if not o["seen_sats"]:
                 self.db.execute("UPDATE addresses SET released_at = ? WHERE order_id = ? AND address = ?", (now(), oid, o["address"]))
@@ -542,7 +730,8 @@ class Shop:
             raise ShopError("bad_state", "No such order.")
         with self.lock:
             if o["state"] == "paid" and not o["test"]:
-                self.db.execute("UPDATE stock SET count = count + ? WHERE model = ?", (o["qty"], o["model"]))
+                # The unit comes off Sold, as a draft, so the owner decides whether to list it again.
+                self.db.execute("UPDATE units SET status = 'draft', sold_at = NULL WHERE id = ?", (o["unit_id"],))
             self._set_state(o, "refunded", "", closed_at=now(), note=(o["note"] + " " if o["note"] else "") + "Refunded. " + str(note)[:300])
 
     def set_note(self, oid: int, note: str) -> None:
@@ -563,7 +752,8 @@ class Shop:
         count = lambda where: self.db.execute(f"SELECT COUNT(*) AS n FROM orders WHERE {where}").fetchone()["n"]
         return {"node_error": self.node_error if now() - self.node_ok_at > 180 else "", "reason": self.open_reason(),
                 "to_ship": count("state = 'paid' AND test = 0"), "attention": count("state = 'attention'"),
-                "waiting": count("state IN ('waiting', 'seen')"), "stock": self.stock()}
+                "waiting": count("state IN ('waiting', 'seen')"),
+                "for_sale": self.db.execute("SELECT COUNT(*) AS n FROM units WHERE status = 'for_sale'").fetchone()["n"]}
 
     # ---- email
 
@@ -638,7 +828,7 @@ class Shop:
         if not o or not o["email"]:
             return
         shop, link = self.get("shop_name"), f"{self.get('site_url')}/order/?id={o['token']}"
-        item = f"{o['qty']} x {MODELS.get(o['model'], o['model'])}"
+        item = item_text(o)
         if kind == "created":
             subject = f"Your order at {shop}: payment details"
             body = (f"Thanks for your order.\n\nItem: {item}\nAmount to pay: {fmt_xbt(o['amount_sats'])} XBT\n"
@@ -661,7 +851,7 @@ class Shop:
         shop, site = x(self.get("shop_name")), self.get("site_url")
         red, ink, muted, line, soft = "#9B091C", "#1C1B1A", "#55524E", "#D9D6D1", "#F6F5F3"
         font = "font-family:Helvetica,Arial,sans-serif;"
-        item = x(f"{o['qty']} x {MODELS.get(o['model'], o['model'])}")
+        item = x(item_text(o))
         amount = fmt_xbt(o["amount_sats"])
         title, lede, at = {
             "created": ("Your order", "Send your payment to finish this order.", 0),
@@ -727,7 +917,7 @@ class Shop:
             return
         what = "A paid order is ready to ship" if kind == "paid" else f"An order needs attention ({o['reason']})"
         self._send_async(to, f"{self.get('shop_name')}: {what.lower()}",
-                         f"{what}.\n\nOrder {o['id']}: {o['qty']} x {MODELS.get(o['model'], o['model'])}, "
+                         f"{what}.\n\nOrder {o['id']}: {item_text(o)}, "
                          f"{fmt_xbt(o['amount_sats'])} XBT.\nOpen the admin screen for details.\n")
 
 

@@ -3,6 +3,8 @@
 Run from the service folder:  python3 -m unittest discover -s tests -v
 """
 import json
+import os
+import sqlite3
 import tempfile
 import threading
 import time
@@ -11,13 +13,25 @@ import urllib.error
 import urllib.request
 
 from hrpay import core
-from hrpay.core import NodeRpc, RpcError, Shop, ShopError, check_password, hash_password
+from hrpay.core import NodeRpc, RpcError, Shop, ShopError, check_password, clean_jpeg, hash_password
 from hrpay.web import make_servers
 
 ORIGIN = "https://hashrate-reserve.shop"
 XPUB = "xpub" + "6CUGRUonZSQ4TWtTMmzXdrXDtypWKiKrhko4egpiMZbpiaQL2jkwSB1icqYh2cfDfVxdx4df189oLKnC5fSwqPfgyP3hooxujYzAu3fDVmz"
-BUYER = {"model": "kd-box", "qty": 1, "name": "Pat Buyer", "line1": "1 Main St", "city": "Springfield",
+BUYER = {"unit": "KD-001", "name": "Pat Buyer", "line1": "1 Main St", "city": "Springfield",
          "region": "IL", "postal": "62701", "country": "US", "email": "pat@example.com"}
+
+
+def jpeg(with_location=True) -> bytes:
+    """A tiny JPEG-shaped file: start, a JFIF block, an EXIF block with a GPS marker, a comment, a table, the picture."""
+    def seg(marker, payload):
+        return bytes([0xFF, marker]) + (len(payload) + 2).to_bytes(2, "big") + payload
+    parts = [b"\xff\xd8", seg(0xE0, b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00")]
+    if with_location:
+        parts += [seg(0xE1, b"Exif\x00\x00GPSLatitude 39.7684 N"), seg(0xE1, b"http://ns.adobe.com/xap/1.0/\x00<x>home</x>"),
+                  seg(0xFE, b"taken at home")]
+    parts += [seg(0xDB, bytes(65)), b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00", b"PICTUREDATA\xff\x00more", b"\xff\xd9"]
+    return b"".join(parts)
 
 
 class FakeNode:
@@ -94,8 +108,10 @@ class Base(unittest.TestCase):
         self.shop = Shop(self.tmp.name, self.node, price_fetch=lambda url: dict(self.rate),
                          mailer=lambda to, subject, body, html="": self.mail.append((to, subject, body, html)))
         self.shop.set_descriptor(XPUB)
-        self.shop.set_stock("kd-box", 3)
-        self.shop.set_stock("hs-box", 1)
+        # Three KD-Box units and one HS-Box unit for sale, at 400 USD each.
+        for model in ("kd-box", "kd-box", "kd-box", "hs-box"):
+            uid = self.shop.add_unit(model, 400)
+            self.shop.update_unit(uid, {"status": "for_sale"})
         self.shop.tick()
 
     def tearDown(self):
@@ -108,12 +124,117 @@ class Base(unittest.TestCase):
     def row(self, view):
         return self.shop.order_by_token(view["token"])
 
+    def unit(self, code):
+        return self.shop.unit_by_code(code)
+
+    def listed(self):
+        return {u["code"]: u for u in self.shop.status()["units"]}
+
     def wait_mail(self, n):
         for _ in range(100):
             if len(self.mail) >= n:
                 return
             time.sleep(0.01)
         self.fail(f"expected {n} emails, got {len(self.mail)}")
+
+
+class Units(Base):
+    def test_codes_are_numbered_per_model(self):
+        self.assertEqual([u["code"] for u in self.shop.units()], ["KD-001", "KD-002", "KD-003", "HS-001"])
+
+    def test_each_unit_has_its_own_price(self):
+        self.shop.update_unit(self.unit("KD-002")["id"], {"price_usd": "350"})
+        self.shop.update_unit(self.unit("HS-001")["id"], {"price_usd": "425.50"})
+        listed = self.listed()
+        self.assertEqual(listed["KD-001"]["price_xbt"], "4.00000000")
+        self.assertEqual(listed["KD-002"]["price_xbt"], "3.50000000")
+        self.assertEqual(listed["HS-001"]["price_xbt"], "4.25500000")
+        self.assertEqual(self.order(unit="KD-002")["amount_xbt"], "3.50000000")
+
+    def test_details_cleaned_flag_and_custom_fields_reach_the_storefront(self):
+        uid = self.unit("KD-001")["id"]
+        self.shop.update_unit(uid, {"hashrate": "1.58 TH/s", "hw_errors": "0.02%", "noise": "52 dB", "cosmetic": "Light scratches",
+                                    "cleaned": "1", "extra": "Fan replaced: Yes\n\nTest period: 9 days"})
+        u = self.listed()["KD-001"]
+        self.assertEqual((u["hashrate"], u["hw_errors"], u["noise"], u["cosmetic"], u["cleaned"]),
+                         ("1.58 TH/s", "0.02%", "52 dB", "Light scratches", True))
+        self.assertEqual([list(x) for x in u["extra"]], [["Fan replaced", "Yes"], ["Test period", "9 days"]])
+        self.assertFalse(self.listed()["KD-002"]["cleaned"])
+        with self.assertRaises(ShopError):
+            self.shop.update_unit(uid, {"extra": "no colon here"})
+
+    def test_no_usd_price_ever_reaches_the_storefront(self):
+        self.shop.update_unit(self.unit("KD-001")["id"], {"price_usd": "377.77"})
+        text = json.dumps(self.shop.status())
+        for secret in ("377", "price_usd", "USD", "peg"):
+            self.assertNotIn(secret, text)
+
+    def test_drafts_and_sold_units_are_not_listed_or_orderable(self):
+        self.shop.update_unit(self.unit("KD-002")["id"], {"status": "draft"})
+        self.shop.update_unit(self.unit("KD-003")["id"], {"status": "sold"})
+        self.assertEqual(sorted(self.listed()), ["HS-001", "KD-001"])
+        for code in ("KD-002", "KD-003", "KD-999", "junk", None):
+            with self.assertRaises(ShopError, msg=str(code)):
+                self.order(unit=code)
+
+    def test_a_unit_being_paid_for_is_reserved_then_sold(self):
+        v = self.order()
+        self.assertEqual(self.listed()["KD-001"]["state"], "reserved")
+        with self.assertRaises(ShopError) as cm:
+            self.order()
+        self.assertEqual(cm.exception.code, "sold_out")
+        self.order(unit="KD-002")                               # another unit is still free
+        self.node.pay(v["address"], 4 * core.SATS, confirmations=2)
+        self.shop.tick()
+        self.assertEqual(self.unit("KD-001")["status"], "sold")
+        self.assertNotIn("KD-001", self.listed())
+
+    def test_unit_with_an_order_cannot_be_deleted(self):
+        self.order()
+        with self.assertRaises(ShopError):
+            self.shop.delete_unit(self.unit("KD-001")["id"])
+        self.shop.delete_unit(self.unit("KD-003")["id"])
+        self.assertIsNone(self.unit("KD-003"))
+
+
+class Photos(Base):
+    def test_location_data_is_removed_from_photos(self):
+        dirty = jpeg()
+        self.assertIn(b"GPSLatitude", dirty)
+        clean = clean_jpeg(dirty)
+        for leak in (b"Exif", b"GPS", b"39.7684", b"adobe", b"taken at home"):
+            self.assertNotIn(leak, clean)
+        self.assertIn(b"JFIF", clean)
+        self.assertTrue(clean.endswith(b"PICTUREDATA\xff\x00more\xff\xd9"))   # the picture itself is untouched
+        self.assertEqual(clean, clean_jpeg(clean))
+        self.assertEqual(clean, jpeg(with_location=False))
+
+    def test_only_real_jpegs_are_accepted(self):
+        uid = self.unit("KD-001")["id"]
+        for bad in (b"", b"GIF89a....", b"\x89PNG\r\n\x1a\n", b"<svg onload=alert(1)>", b"\xff\xd8\xff\xe1\xff\xff", b"\xff\xd8 no markers"):
+            with self.assertRaises(ShopError, msg=repr(bad[:8])):
+                self.shop.add_photo(uid, bad)
+        with self.assertRaises(ShopError):
+            self.shop.add_photo(uid, jpeg() + b"0" * core.MAX_PHOTO_BYTES)
+
+    def test_photos_are_stored_listed_reordered_and_deleted(self):
+        uid = self.unit("KD-001")["id"]
+        a = self.shop.add_photo(uid, jpeg())
+        b = self.shop.add_photo(uid, jpeg())
+        self.assertEqual(self.listed()["KD-001"]["photos"], [f"/v1/photos/{a}", f"/v1/photos/{b}"])
+        with open(self.shop.photo_path(a), "rb") as f:
+            self.assertNotIn(b"GPS", f.read())
+        self.shop.change_photos(uid, b, "first")
+        self.assertEqual(self.listed()["KD-001"]["photos"][0], f"/v1/photos/{b}")
+        self.shop.change_photos(uid, a, "delete")
+        self.assertIsNone(self.shop.photo_path(a))
+        self.assertEqual(len(self.listed()["KD-001"]["photos"]), 1)
+        for name in ("../shop.db", "..%2fshop.db", "auth.json", a.replace(".jpg", ".png"), ""):
+            self.assertIsNone(self.shop.photo_path(name))
+        for _ in range(core.MAX_PHOTOS - 1):
+            self.shop.add_photo(uid, jpeg())
+        with self.assertRaises(ShopError):
+            self.shop.add_photo(uid, jpeg())
 
 
 class Lifecycle(Base):
@@ -125,12 +246,13 @@ class Lifecycle(Base):
         self.assertEqual(self.shop.public_view(self.row(v))["amount_xbt"], "4.00000000")
         self.rate["USD"] = 133.33
         self.shop.price._checked = 0
-        self.assertEqual(self.order()["amount_xbt"], "3.00007501")  # rounded up, never down
+        self.assertEqual(self.order(unit="KD-002")["amount_xbt"], "3.00007501")  # rounded up, never down
+        self.shop.update_unit(self.unit("KD-001")["id"], {"price_usd": "999"})
+        self.assertEqual(self.shop.public_view(self.row(v))["amount_xbt"], "4.00000000")  # a later price change cannot touch it
 
     def test_waiting_to_seen_to_paid_to_shipped(self):
         v = self.order()
-        self.assertEqual(v["state"], "waiting")
-        self.assertEqual(self.shop.stock()["kd-box"], {"on_hand": 3, "available": 2})
+        self.assertEqual((v["state"], v["unit"]), ("waiting", "KD-001"))
         txid = self.node.pay(v["address"], 4 * core.SATS)
         self.shop.tick()
         self.assertEqual(self.row(v)["state"], "seen")
@@ -141,7 +263,6 @@ class Lifecycle(Base):
         self.node.confirm(txid, 2)
         self.shop.tick()
         self.assertEqual(self.row(v)["state"], "paid")
-        self.assertEqual(self.shop.stock()["kd-box"], {"on_hand": 2, "available": 2})
         self.shop.mark_shipped(self.row(v)["id"], "1Z999")
         pv = self.shop.public_view(self.row(v))
         self.assertEqual((pv["state"], pv["tracking"]), ("shipped", "1Z999"))
@@ -150,18 +271,21 @@ class Lifecycle(Base):
         for word in ("payment details", "Payment received", "has shipped"):
             self.assertIn(word, subjects)
         created = next(m for m in self.mail if "payment details" in m[1])
+        self.assertIn("Goldshell KD-Box, unit KD-001", created[2])
         self.assertIn("4.00000000 XBT", created[3])          # the styled version carries the same facts
+        self.assertIn("unit KD-001", created[3])
         self.assertIn(v["address"], created[3])
         self.assertIn("/order/?id=" + v["token"], created[3])
         self.assertNotIn("USD", created[3])
         self.assertIn("1Z999", next(m for m in self.mail if "has shipped" in m[1])[3])
 
-    def test_unpaid_order_expires_and_frees_stock(self):
+    def test_unpaid_order_expires_and_frees_the_unit(self):
         v = self.order()
         self.shop.db.execute("UPDATE orders SET expires = ? WHERE token = ?", (core.now() - 1, v["token"]))
         self.shop.tick()
         self.assertEqual(self.row(v)["state"], "expired")
-        self.assertEqual(self.shop.stock()["kd-box"]["available"], 3)
+        self.assertEqual(self.listed()["KD-001"]["state"], "available")
+        self.order()                                           # and it can be ordered again
 
     def test_payment_seen_stops_the_clock(self):
         v = self.order()
@@ -186,10 +310,11 @@ class Lifecycle(Base):
         self.shop.tick()
         r = self.row(v)
         self.assertEqual((r["state"], r["reason"]), ("attention", "underpaid"))
-        self.assertEqual(self.shop.stock()["kd-box"]["available"], 2)  # still held for the buyer
+        self.assertEqual(self.listed()["KD-001"]["state"], "reserved")  # still held for the buyer
         self.node.pay(v["address"], 1 * core.SATS, confirmations=2)
         self.shop.tick()
         self.assertEqual(self.row(v)["state"], "paid")
+        self.assertEqual(self.unit("KD-001")["status"], "sold")
 
     def test_two_payments_add_up_and_confirmations_show_the_lowest(self):
         v = self.order()
@@ -211,7 +336,7 @@ class Lifecycle(Base):
         self.assertEqual(r["state"], "paid")
         self.assertIn("Overpaid by 1.00000000 XBT", r["note"])
 
-    def test_late_payment_is_flagged_not_silently_accepted(self):
+    def test_late_payment_is_flagged_and_does_not_take_the_unit(self):
         v = self.order()
         self.shop.db.execute("UPDATE orders SET expires = ? WHERE token = ?", (core.now() - 1, v["token"]))
         self.shop.tick()
@@ -219,21 +344,32 @@ class Lifecycle(Base):
         self.shop.tick()
         r = self.row(v)
         self.assertEqual((r["state"], r["reason"]), ("attention", "late"))
-        self.assertEqual(self.shop.stock()["kd-box"]["on_hand"], 3)
+        self.assertEqual(self.unit("KD-001")["status"], "for_sale")
 
-    def test_cancel_and_refund_put_stock_back(self):
+    def test_refund_takes_the_unit_off_sold(self):
         v = self.order()
         self.node.pay(v["address"], 4 * core.SATS, confirmations=2)
         self.shop.tick()
-        self.assertEqual(self.shop.stock()["kd-box"]["on_hand"], 2)
+        self.assertEqual(self.unit("KD-001")["status"], "sold")
         self.shop.mark_refunded(self.row(v)["id"], "txid abc")
-        self.assertEqual(self.shop.stock()["kd-box"]["on_hand"], 3)
+        self.assertEqual(self.unit("KD-001")["status"], "draft")   # the owner decides whether to list it again
         self.assertEqual(self.row(v)["state"], "refunded")
+
+    def test_test_orders_never_hold_or_sell_a_unit(self):
+        draft = self.shop.add_unit("kd-box", 1)
+        code = self.shop.unit_by_id(draft)["code"]
+        v = self.shop.create_order({**BUYER, "unit": code}, test=True)
+        self.assertEqual(v["amount_xbt"], "0.01000000")
+        self.assertFalse(self.shop.unit_held(draft))
+        self.node.pay(v["address"], core.to_sats("0.01"), confirmations=3)
+        self.shop.tick()
+        self.assertEqual(self.row(v)["state"], "paid")
+        self.assertEqual(self.shop.unit_by_id(draft)["status"], "draft")
 
 
 class Addresses(Base):
     def test_each_order_gets_its_own_address(self):
-        a, b = self.order(), self.order()
+        a, b = self.order(), self.order(unit="KD-002")
         self.assertNotEqual(a["address"], b["address"])
 
     def test_unused_address_is_reused_only_after_the_cooldown(self):
@@ -243,7 +379,7 @@ class Addresses(Base):
         b = self.order()
         self.assertNotEqual(a["address"], b["address"])           # still cooling down
         self.shop.db.execute("UPDATE addresses SET released_at = ? WHERE address = ?", (core.now() - 8 * 86400, a["address"]))
-        c = self.order()
+        c = self.order(unit="KD-002")
         self.assertEqual(c["address"], a["address"])              # cooled down, never received anything
 
     def test_paid_address_is_never_reused(self):
@@ -253,7 +389,7 @@ class Addresses(Base):
         self.node.pay(a["address"], 1000)
         self.shop.tick()
         self.shop.db.execute("UPDATE addresses SET released_at = ? WHERE address = ?", (core.now() - 30 * 86400, a["address"]))
-        self.assertNotEqual(self.order()["address"], a["address"])
+        self.assertNotEqual(self.order(unit="KD-002")["address"], a["address"])
 
 
 class Safety(Base):
@@ -283,24 +419,21 @@ class Safety(Base):
         self.rate["time"] = time.time() - 3600
         self.shop.price._checked = 0
         self.assertEqual(self.shop.open_reason(), "price_unavailable")
+        self.assertFalse(self.listed()["KD-001"].get("price_xbt"))
         with self.assertRaises(ShopError):
             self.order()
 
-    def test_sold_out_and_limits(self):
-        self.order(model="hs-box")
-        with self.assertRaises(ShopError) as cm:
-            self.order(model="hs-box")
-        self.assertEqual(cm.exception.code, "sold_out")
-        for bad in ({"qty": 3}, {"qty": 0}, {"model": "antminer"}, {"country": "FR"}, {"email": "nope"},
-                    {"name": ""}, {"name": "x" * 101}, {"refund_address": "notanaddress"}, {"website": "http://spam"}):
+    def test_order_details_are_checked(self):
+        for bad in ({"country": "FR"}, {"email": "nope"}, {"name": ""}, {"name": "x" * 101},
+                    {"refund_address": "notanaddress"}, {"website": "http://spam"}):
             with self.assertRaises(ShopError, msg=str(bad)):
                 self.order(**bad)
 
     def test_hourly_cap(self):
         self.shop.set("hourly_order_cap", 2)
-        self.order(), self.order()
+        self.order(), self.order(unit="KD-002")
         with self.assertRaises(ShopError) as cm:
-            self.order()
+            self.order(unit="KD-003")
         self.assertEqual(cm.exception.code, "busy")
 
     def test_buyer_view_has_no_personal_details(self):
@@ -380,8 +513,9 @@ class Http(Base):
             s.server_close()
         super().tearDown()
 
-    def req(self, url, data=None, headers=None, method=None):
-        r = urllib.request.Request(url, data=json.dumps(data).encode() if data is not None else None, headers=headers or {}, method=method)
+    def req(self, url, data=None, headers=None, method=None, raw=None):
+        body = raw if raw is not None else (json.dumps(data).encode() if data is not None else None)
+        r = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
         try:
             with urllib.request.urlopen(r, timeout=10) as resp:
                 return resp.status, dict(resp.headers), resp.read()
@@ -391,16 +525,26 @@ class Http(Base):
     def test_status_and_order_over_http(self):
         code, headers, body = self.req(self.base + "/v1/status", headers={"Origin": ORIGIN})
         st = json.loads(body)
-        self.assertEqual((code, st["open"], st["models"]["kd-box"]["price_xbt"]), (200, True, "4.00000000"))
+        self.assertEqual((code, st["open"], len(st["units"]), st["units"][0]["price_xbt"]), (200, True, 4, "4.00000000"))
         self.assertEqual(headers["Access-Control-Allow-Origin"], ORIGIN)
         self.assertNotIn("Python", headers.get("Server", ""))
-        self.assertNotIn("peg", body.decode())
+        self.assertNotIn("USD", body.decode())
         code, _, body = self.req(self.base + "/v1/orders", BUYER, {"Origin": ORIGIN, "Content-Type": "application/json"})
         self.assertEqual(code, 201)
         token = json.loads(body)["token"]
         code, _, body = self.req(self.base + "/v1/orders/" + token, headers={"Origin": ORIGIN})
-        self.assertEqual((code, json.loads(body)["state"]), (200, "waiting"))
+        self.assertEqual((code, json.loads(body)["state"], json.loads(body)["unit"]), (200, "waiting", "KD-001"))
         self.assertEqual(self.req(self.base + "/v1/orders/" + "A" * 32)[0], 404)
+        self.assertEqual(self.req(self.base + "/v1/orders", BUYER, {"Origin": ORIGIN, "Content-Type": "application/json"})[0], 409)
+
+    def test_photos_are_served_to_everyone_and_nothing_else_is(self):
+        name = self.shop.add_photo(self.unit("KD-001")["id"], jpeg())
+        code, headers, body = self.req(self.base + "/v1/photos/" + name)
+        self.assertEqual((code, headers["Content-Type"]), (200, "image/jpeg"))
+        self.assertIn("max-age", headers["Cache-Control"])
+        self.assertNotIn(b"GPS", body)
+        for path in ("/v1/photos/../shop.db", "/v1/photos/auth.json", "/v1/photos/" + "0" * 24 + ".jpg", "/v1/photos/"):
+            self.assertEqual(self.req(self.base + path)[0], 404, path)
 
     def test_other_websites_are_refused(self):
         self.assertEqual(self.req(self.base + "/v1/status", headers={"Origin": "https://evil.example"})[0], 403)
@@ -411,8 +555,9 @@ class Http(Base):
 
     def test_order_creation_is_rate_limited_per_visitor(self):
         hdr = {"Origin": ORIGIN, "Content-Type": "application/json"}
-        codes = [self.req(self.base + "/v1/orders", {**BUYER, "qty": 9}, hdr)[0] for _ in range(7)]
-        self.assertEqual(codes[:5], [400] * 5)
+        codes = [self.req(self.base + "/v1/orders", {**BUYER, "unit": "KD-999"}, hdr)[0] for _ in range(7)]
+        self.assertNotIn(201, codes)
+        self.assertNotIn(429, codes[:5])
         self.assertEqual(codes[5:], [429, 429])
 
     def test_oversized_body_is_refused(self):
@@ -420,44 +565,74 @@ class Http(Base):
         self.assertEqual(self.req(self.base + "/v1/orders", {**BUYER, "name": "x" * 20000}, hdr)[0], 413)
 
     def test_public_port_has_no_admin_and_admin_needs_a_password(self):
-        for path in ("/", "/login", "/settings", "/api/summary", "/order/1"):
+        for path in ("/", "/login", "/settings", "/units", "/unit/1", "/api/summary", "/order/1", "/static/admin.js"):
             self.assertEqual(self.req(self.base + path)[0], 404, path)
+        self.assertEqual(self.req(self.base + "/unit/1/photo", raw=jpeg(), headers={"Content-Type": "image/jpeg"})[0], 404)
         code, _, body = self.req(self.admin + "/")
         self.assertIn(b"No password yet", body)   # redirected to the sign-in page
         self.assertNotIn(b"Orders</h1>", body)
         core.save_password(self.tmp.name, "a-long-test-password")
-        code, _, body = self.req(self.admin + "/settings")
-        self.assertIn(b"Sign in", body)
-        self.assertNotIn(b"Shop wallet key", body)
+        for path in ("/settings", "/units", "/unit/1"):
+            code, _, body = self.req(self.admin + path)
+            self.assertIn(b"Sign in", body)
+            self.assertNotIn(b"Shop wallet key", body)
+            self.assertNotIn(b"KD-001", body)
+        self.assertEqual(self.req(self.admin + "/unit/1/photo", raw=jpeg(), headers={"Content-Type": "image/jpeg"})[0], 403)
+        self.assertEqual(self.unit("KD-001")["photos"], "[]")
 
     def test_admin_sign_in_and_actions(self):
         import http.cookiejar, re, urllib.parse
         core.save_password(self.tmp.name, "a-long-test-password")
         opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
         post = lambda path, **f: opener.open(self.admin + path, urllib.parse.urlencode(f).encode(), timeout=10).read().decode()
+        get = lambda path: opener.open(self.admin + path, timeout=10).read().decode()
         self.assertIn("Wrong password", post("/login", password="nope"))
         page = post("/login", password="a-long-test-password")
         self.assertIn("Open for orders", page)
+        self.assertIn("4 units for sale", page)
         csrf = re.search(r"name='csrf' value='([^']+)'", page).group(1)
         try:
-            post("/stock", **{"kd-box": "9", "hs-box": "9", "csrf": "wrong"})
+            post("/units/add", model="kd-box", price_usd="1", csrf="wrong")
             self.fail("a form without the right token must be refused")
         except urllib.error.HTTPError as err:
             self.assertEqual(err.code, 403)
-        self.assertEqual(self.shop.stock()["kd-box"]["on_hand"], 3)
-        post("/stock", **{"kd-box": "7", "hs-box": "2", "csrf": csrf})
-        self.assertEqual(self.shop.stock()["kd-box"]["on_hand"], 7)
-        page = post("/test", model="kd-box", qty="1", email="me@example.com", csrf=csrf)
+        self.assertEqual(len(self.shop.units()), 4)
+
+        # Add a unit, fill it in, upload a photo, put it on sale.
+        page = post("/units/add", model="hs-box", price_usd="385", csrf=csrf)
+        self.assertIn("Unit HS-002", page)
+        uid = self.unit("HS-002")["id"]
+        page = post(f"/unit/{uid}/save", csrf=csrf, status="for_sale", price_usd="390", hashrate="232 GH/s", hw_errors="0.1%",
+                    noise="36 dB", cosmetic="Clean", cleaned="1", extra="Fan replaced: No")
+        self.assertIn("Saved.", page)
+        u = self.unit("HS-002")
+        self.assertEqual((u["status"], u["price_usd"], u["cleaned"], u["hashrate"]), ("for_sale", 390.0, 1, "232 GH/s"))
+        page = post(f"/unit/{uid}/save", csrf=csrf, status="for_sale", price_usd="390", hashrate="232 GH/s", hw_errors="", noise="", cosmetic="", extra="")
+        self.assertEqual(self.unit("HS-002")["cleaned"], 0)     # an unticked box means not cleaned
+        up = urllib.request.Request(self.admin + f"/unit/{uid}/photo", data=jpeg(), headers={"Content-Type": "image/jpeg", "X-CSRF": csrf})
+        self.assertEqual(opener.open(up, timeout=10).status, 201)
+        name = json.loads(self.unit("HS-002")["photos"])[0]
+        self.assertIn(f"/photo/{name}", get(f"/unit/{uid}"))
+        self.assertNotIn(b"GPS", opener.open(self.admin + f"/photo/{name}", timeout=10).read())
+        self.assertIn("HS-002", get("/units"))
+        self.assertIn("fetch(", get("/static/admin.js"))
+        post(f"/unit/{uid}/photo-delete", csrf=csrf, name=name)
+        self.assertEqual(self.unit("HS-002")["photos"], "[]")
+
+        # A test order on a draft unit.
+        post("/units/add", model="kd-box", price_usd="1", csrf=csrf)
+        page = post("/test", unit="KD-004", email="me@example.com", csrf=csrf)
         self.assertIn("Test order created", page)
         self.assertIn("bc1qfake", page)
-        self.assertEqual(self.shop.stock()["kd-box"]["available"], 7)   # test orders never hold stock
-        page = post("/settings", csrf=csrf, **{"peg-kd-box": "1", "peg-hs-box": "400", "lock_minutes": "20", "confirmations": "2",
-                    "max_per_order": "2", "retention_days": "60", "reuse_days": "7", "countries": "US, CA",
-                    "site_url": "https://hashrate-reserve.shop", "smtp_host": "", "smtp_port": "465", "smtp_from": "", "smtp_user": "",
-                    "hook_url": ""})
+        self.assertIn("unit KD-004", page)
+        self.assertFalse(self.shop.unit_held(self.unit("KD-004")["id"]))
+
+        page = post("/settings", csrf=csrf, **{"lock_minutes": "20", "confirmations": "2", "retention_days": "60", "reuse_days": "7",
+                    "countries": "US, CA", "site_url": "https://hashrate-reserve.shop", "smtp_host": "", "smtp_port": "465",
+                    "smtp_from": "", "smtp_user": "", "hook_url": ""})
         self.assertIn("Saved.", page)
+        self.assertNotIn("price in USD", page)                   # prices live on units now
         self.assertEqual(self.shop.get("countries"), ["US", "CA"])
-        self.assertEqual(self.shop.status()["models"]["kd-box"]["price_xbt"], "0.01000000")
         post("/pause", paused="1", csrf=csrf)
         self.assertEqual(self.shop.status()["reason"], "paused")
 

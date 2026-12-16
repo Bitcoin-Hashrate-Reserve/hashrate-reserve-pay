@@ -23,7 +23,7 @@ This repository is private. Do not publish it or add it to a registry.
 | Interface | Port | Who reaches it | What it answers |
 | --- | --- | --- | --- |
 | Shop Checkout | 8080 | Buyers, through StartTunnel | `GET /v1/status`, `POST /v1/orders`, `GET /v1/orders/CODE`, `GET /v1/health` |
-| Admin | 8081 | The owner, on the home network and Tor | Orders, stock, shipping, settings, test orders |
+| Admin | 8081 | The owner, on the home network and Tor | Orders, units and their photos, shipping, settings, test orders |
 
 The checkout refuses requests from any website other than the storefront address saved in Settings.
 

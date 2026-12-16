@@ -15,7 +15,8 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .core import DEFAULTS, MODELS, Shop, ShopError, check_password, fmt_xbt, load_password_hash, now
+from .core import (DEFAULTS, MAX_PHOTO_BYTES, MAX_PHOTOS, MODELS, Shop, ShopError, check_password, fmt_xbt, item_text,
+                   load_password_hash, now)
 
 MAX_BODY = 8 * 1024
 
@@ -71,7 +72,8 @@ class Quiet(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        if "Cache-Control" not in (extra or {}):
+            self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         for k, v in (extra or {}).items():
@@ -83,12 +85,19 @@ class Quiet(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True  # the browser went away before the answer was sent
 
-    def read_body(self) -> bytes:
+    def send_photo(self, name: str, cache: str):
+        path = self.shop.photo_path(name)
+        if not path:
+            return self.send_body(404, b"", "text/plain")
+        with open(path, "rb") as f:
+            self.send_body(200, f.read(), "image/jpeg", {"Cache-Control": cache})
+
+    def read_body(self, limit: int = MAX_BODY) -> bytes:
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             n = -1
-        if n < 0 or n > MAX_BODY:
+        if n < 0 or n > limit:
             raise ShopError("too_large", "The request is too large.", 413)
         return self.rfile.read(n) if n else b""
 
@@ -96,7 +105,8 @@ class Quiet(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------------------------- public
 
 class PublicHandler(Quiet):
-    read_limit = Limiter(120, 60)
+    read_limit = Limiter(600, 60)
+    photo_limit = Limiter(3000, 60)
     create_limit = Limiter(5, 600)
 
     def cors(self) -> dict:
@@ -124,6 +134,10 @@ class PublicHandler(Quiet):
             path = urllib.parse.urlsplit(self.path).path
             if path == "/v1/health":
                 return self.send_body(200, b'{"ok":true}', "application/json")
+            if path.startswith("/v1/photos/"):
+                if not self.photo_limit.allow(self.client_ip()):
+                    return self.send_body(429, b"", "text/plain")
+                return self.send_photo(path[len("/v1/photos/"):], "public, max-age=86400")
             if not self.origin_ok():
                 raise ShopError("forbidden", "Not allowed.", 403)
             if not self.read_limit.allow(self.client_ip()):
@@ -188,6 +202,57 @@ code{background:#efedea;padding:.05em .3em;border-radius:4px;word-break:break-al
 .pill{display:inline-block;padding:.05rem .55rem;border-radius:999px;font-size:.85rem;font-weight:700;background:#efedea}
 .pill.attention{background:#fbeeee;color:#9b091c}.pill.paid{background:#ecf4ee;color:#2c5e3d}
 form.inline{display:inline}
+.photos{display:grid;grid-template-columns:repeat(auto-fill,minmax(11rem,1fr));gap:1rem;margin:.75rem 0}
+.ph img{display:block;width:100%;aspect-ratio:4/3;object-fit:cover;border:1px solid #d9d6d1;border-radius:6px;margin-bottom:.4rem}
+.ph button{font-size:.85rem;padding:.25rem .55rem}button:disabled{opacity:.55;cursor:default}
+"""
+
+ADMIN_JS = """// Shrinks each chosen photo in the browser, then uploads it. Redrawing the photo also drops its hidden camera data.
+(function () {
+  var input = document.getElementById('photo-input');
+  if (!input) return;
+  var status = document.getElementById('photo-status');
+
+  function shrink(file) {
+    return new Promise(function (resolve, reject) {
+      var url = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () {
+        var k = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight));
+        var c = document.createElement('canvas');
+        c.width = Math.round(img.naturalWidth * k);
+        c.height = Math.round(img.naturalHeight * k);
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(url);
+        c.toBlob(function (b) { b ? resolve(b) : reject(new Error('This photo could not be read.')); }, 'image/jpeg', 0.85);
+      };
+      img.onerror = function () {
+        URL.revokeObjectURL(url);
+        reject(new Error('This photo could not be read. Use a JPEG or PNG.'));
+      };
+      img.src = url;
+    });
+  }
+
+  input.addEventListener('change', async function () {
+    var files = Array.prototype.slice.call(input.files || []);
+    for (var i = 0; i < files.length; i++) {
+      try {
+        status.textContent = 'Preparing photo ' + (i + 1) + ' of ' + files.length;
+        var blob = await shrink(files[i]);
+        status.textContent = 'Uploading photo ' + (i + 1) + ' of ' + files.length;
+        var r = await fetch(input.dataset.url, { method: 'POST', credentials: 'same-origin',
+          headers: { 'Content-Type': 'image/jpeg', 'X-CSRF': input.dataset.csrf }, body: blob });
+        var j = await r.json();
+        if (!r.ok) throw new Error(j.message || 'The upload failed.');
+      } catch (err) {
+        status.textContent = 'Not done: ' + err.message;
+        return;
+      }
+    }
+    location.reload();
+  });
+})();
 """
 
 STATE_LABEL = {"waiting": "Waiting for payment", "seen": "Payment seen", "paid": "Paid", "shipped": "Shipped",
@@ -221,12 +286,12 @@ class AdminHandler(Quiet):
         return None
 
     def page(self, title: str, body: str, status: int = 200, nav: bool = True):
-        head = ("<header><b>Hashrate Reserve admin</b><a href='/'>Orders</a><a href='/settings'>Settings</a>"
+        head = ("<header><b>Hashrate Reserve admin</b><a href='/'>Orders</a><a href='/units'>Units</a><a href='/settings'>Settings</a>"
                 "<a href='/test'>Test order</a><a href='/logout'>Sign out</a></header>") if nav else ""
         doc = (f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'>"
                f"<meta name='robots' content='noindex'><title>{e(title)}</title><style>{CSS}</style></head><body>{head}<main>{body}</main></body></html>")
         self.send_body(status, doc.encode(), "text/html; charset=utf-8",
-                       {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+                       {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self' blob:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'",
                         "X-Frame-Options": "DENY"})
 
     def redirect(self, to: str, cookie: str | None = None):
@@ -273,6 +338,14 @@ class AdminHandler(Quiet):
                 return self.settings_page(s, q.get("msg", [""])[0])
             if path == "/test":
                 return self.test_page(s, q.get("msg", [""])[0])
+            if path == "/units":
+                return self.units_page(s, q.get("msg", [""])[0])
+            if path.startswith("/unit/"):
+                return self.unit_page(s, path[len("/unit/"):], q.get("msg", [""])[0])
+            if path.startswith("/photo/"):
+                return self.send_photo(path[len("/photo/"):], "private, max-age=3600")
+            if path == "/static/admin.js":
+                return self.send_body(200, ADMIN_JS.encode(), "text/javascript; charset=utf-8")
             if path.startswith("/order/"):
                 return self.order_page(s, path[len("/order/"):], q.get("msg", [""])[0])
             self.page("Not found", "<h1>Not found</h1>", 404)
@@ -282,6 +355,8 @@ class AdminHandler(Quiet):
     def do_POST(self):
         try:
             path = urllib.parse.urlsplit(self.path).path
+            if path.startswith("/unit/") and path.endswith("/photo"):
+                return self.upload_photo(path)
             f = self.form()
             if path == "/login":
                 return self.login(f)
@@ -292,9 +367,23 @@ class AdminHandler(Quiet):
                 return self.page("Not allowed", "<h1>That form has expired. Go back and reload the page.</h1>", 403)
             back, msg = "/", "Saved."
             try:
-                if path == "/stock":
-                    for m in MODELS:
-                        self.shop.set_stock(m, int(f.get(m, "0") or 0))
+                if path == "/units/add":
+                    uid = self.shop.add_unit(f.get("model", ""), f.get("price_usd", ""))
+                    back, msg = f"/unit/{uid}", "Unit added as a draft. Fill in its details, add photos, then set it to For sale."
+                elif path.startswith("/unit/"):
+                    uid_s, _, action = path[len("/unit/"):].partition("/")
+                    uid = int(uid_s)
+                    back = f"/unit/{uid}"
+                    if action == "save":
+                        self.shop.update_unit(uid, {k: f.get(k, "") for k in ("price_usd", "status", "hashrate", "hw_errors", "noise", "cosmetic", "extra")}
+                                              | {"cleaned": "1" if f.get("cleaned") else "0"})
+                    elif action == "delete":
+                        self.shop.delete_unit(uid)
+                        back, msg = "/units", "Unit deleted."
+                    elif action in ("photo-delete", "photo-first"):
+                        self.shop.change_photos(uid, f.get("name", ""), "first" if action == "photo-first" else "delete")
+                    else:
+                        return self.page("Not found", "<h1>Not found</h1>", 404)
                 elif path == "/pause":
                     self.shop.set("paused", f.get("paused") == "1")
                 elif path == "/settings":
@@ -318,11 +407,11 @@ class AdminHandler(Quiet):
                     back = "/settings"
                     msg = "The outside world sees this service as " + self.outbound_address() + ". It should be your StartTunnel address, not your home address."
                 elif path == "/test":
-                    o = self.shop.create_order({k: f.get(k, "") for k in ("model", "qty", "email")} | {
+                    o = self.shop.create_order({"unit": f.get("unit", ""), "email": f.get("email", "")} | {
                         "name": "Test order", "line1": "Test", "city": "Test", "postal": "00000",
                         "country": (self.shop.get("countries") or ["US"])[0]}, test=True)
                     oid = self.shop.order_by_token(o["token"])["id"]
-                    back, msg = f"/order/{oid}", "Test order created. It does not touch stock."
+                    back, msg = f"/order/{oid}", "Test order created. It does not hold the unit or mark it sold."
                 elif path.startswith("/order/"):
                     oid_s, _, action = path[len("/order/"):].partition("/")
                     oid = int(oid_s)
@@ -402,12 +491,8 @@ class AdminHandler(Quiet):
         paused = shop.get("paused")
         out.append(f"<form method='post' action='/pause' class='inline'>{c}<input type='hidden' name='paused' value='{'0' if paused else '1'}'>"
                    f"<button class='quiet'>{'Resume taking orders' if paused else 'Pause new orders'}</button></form>")
-        st = shop.stock()
-        out.append(f"<h2>Stock</h2><form method='post' action='/stock' class='card'>{c}")
-        for m, title in MODELS.items():
-            out.append(f"<label for='s-{m}'>{e(title)} on hand</label><input id='s-{m}' name='{m}' type='number' min='0' max='10000' "
-                       f"value='{st[m]['on_hand']}'> <span class='fine'>{st[m]['available']} free to sell</span>")
-        out.append("<p><button>Save stock</button></p></form>")
+        n_sale = sm["for_sale"]
+        out.append(f"<p>{n_sale} unit{'' if n_sale == 1 else 's'} for sale. <a href='/units'>Manage units</a></p>")
         rows = shop.db.execute(
             "SELECT * FROM orders ORDER BY CASE state WHEN 'attention' THEN 0 WHEN 'paid' THEN 1 WHEN 'seen' THEN 2 WHEN 'waiting' THEN 3 ELSE 4 END, "
             "id DESC LIMIT 300").fetchall()
@@ -415,7 +500,7 @@ class AdminHandler(Quiet):
         for o in rows:
             label = STATE_LABEL.get(o["state"], o["state"]) + (f" ({o['reason']})" if o["reason"] else "") + (" [test]" if o["test"] else "")
             out.append(f"<tr><td><a href='/order/{o['id']}'>#{o['id']}</a></td><td><span class='pill {e(o['state'])}'>{e(label)}</span></td>"
-                       f"<td>{o['qty']} x {e(MODELS.get(o['model'], o['model']))}</td><td>{fmt_xbt(o['amount_sats'])}</td>"
+                       f"<td>{e(item_text(o))}</td><td>{fmt_xbt(o['amount_sats'])}</td>"
                        f"<td>{when(o['created'])}</td><td>{e(o['name'])}{', ' + e(o['city']) if o['city'] else ''}</td></tr>")
         if not rows:
             out.append("<tr><td colspan='6'>No orders yet.</td></tr>")
@@ -436,7 +521,7 @@ class AdminHandler(Quiet):
             addr = "<i>Personal details deleted.</i>"
         out = [self.banner(msg), f"<h1>Order #{o['id']}{' [test]' if o['test'] else ''}</h1>",
                f"<p><span class='pill {e(o['state'])}'>{e(label)}</span></p><table>",
-               f"<tr><th>Item</th><td>{o['qty']} x {e(MODELS.get(o['model'], o['model']))}</td></tr>",
+               f"<tr><th>Item</th><td>{e(item_text(o))}{(' <a href=' + chr(39) + '/unit/' + str(o['unit_id']) + chr(39) + '>Open unit</a>') if o['unit_id'] else ''}</td></tr>",
                f"<tr><th>Amount due</th><td>{fmt_xbt(o['amount_sats'])} XBT</td></tr>",
                f"<tr><th>Received</th><td>{fmt_xbt(o['seen_sats'])} XBT seen, {fmt_xbt(o['conf_sats'])} XBT confirmed, {o['confirmations']} confirmations</td></tr>",
                f"<tr><th>Pay to</th><td><code>{e(o['address'])}</code></td></tr>",
@@ -465,29 +550,111 @@ class AdminHandler(Quiet):
         self.page(f"Order {o['id']}", "".join(out))
 
     def test_page(self, s, msg):
-        opts = "".join(f"<option value='{m}'>{e(t)}</option>" for m, t in MODELS.items())
-        self.page("Test order", f"{self.banner(msg)}<h1>Test order</h1><p>Creates a real order with a real address and amount, without touching stock. "
-                  "For a cheap test, first lower the peg in Settings, for example to 1 USD.</p>"
+        units = self.shop.units()
+        if not units:
+            return self.page("Test order", f"{self.banner(msg)}<h1>Test order</h1><p>Add a unit first. A draft unit is enough.</p><p><a href='/units'>Go to Units</a></p>")
+        opts = "".join(f"<option value='{e(u['code'])}'>{e(u['code'])}, {e(MODELS[u['model']])}, {u['price_usd']:,.2f} USD</option>" for u in units)
+        self.page("Test order", f"{self.banner(msg)}<h1>Test order</h1><p>Creates a real order with a real address and amount for the unit you pick, "
+                  "at that unit's price. It does not hold the unit or mark it sold. For a cheap test, make a draft unit priced at 1 USD.</p>"
                   f"<form method='post' action='/test' class='card'><input type='hidden' name='csrf' value='{s['csrf']}'>"
-                  f"<label for='m'>Machine</label><select id='m' name='model'>{opts}</select>"
-                  "<label for='q'>Quantity</label><input id='q' name='qty' type='number' min='1' value='1'>"
+                  f"<label for='u'>Unit</label><select id='u' name='unit'>{opts}</select>"
                   "<label for='em'>Email for the order emails</label><input id='em' type='email' name='email' required>"
                   "<p><button>Create test order</button></p></form>")
 
+    # ---- units
+
+    def units_page(self, s, msg):
+        shop, c = self.shop, f"<input type='hidden' name='csrf' value='{s['csrf']}'>"
+        label = {"draft": "Draft", "for_sale": "For sale", "sold": "Sold"}
+        out = [self.banner(msg), "<h1>Units</h1><p>Each machine you sell is its own unit, with its own price, details and photos. "
+               "Only units set to For sale appear on the website.</p>",
+               "<table><tr><th>Unit</th><th>Model</th><th>Status</th><th>Price</th><th>Photos</th><th>Cleaned</th></tr>"]
+        units = shop.units()
+        for u in units:
+            status = label[u["status"]] + (", being paid for" if shop.unit_held(u["id"]) else "")
+            out.append(f"<tr><td><a href='/unit/{u['id']}'>{e(u['code'])}</a></td><td>{e(MODELS[u['model']])}</td>"
+                       f"<td><span class='pill {'paid' if u['status'] == 'for_sale' else ''}'>{e(status)}</span></td>"
+                       f"<td>{u['price_usd']:,.2f} USD</td><td>{len(json.loads(u['photos']))}</td><td>{'Yes' if u['cleaned'] else 'No'}</td></tr>")
+        if not units:
+            out.append("<tr><td colspan='6'>No units yet.</td></tr>")
+        opts = "".join(f"<option value='{m}'>{e(t)}</option>" for m, t in MODELS.items())
+        out.append(f"</table><h2>Add a unit</h2><form method='post' action='/units/add' class='card'>{c}"
+                   f"<label for='m'>Model</label><select id='m' name='model'>{opts}</select>"
+                   "<label for='p'>Price in USD (never shown to buyers)</label><input id='p' name='price_usd' type='number' min='0.01' step='0.01' value='400'>"
+                   "<p><button>Add unit</button></p></form>")
+        self.page("Units", "".join(out))
+
+    def unit_page(self, s, uid_s, msg):
+        try:
+            u = self.shop.unit_by_id(int(uid_s))
+        except ValueError:
+            u = None
+        if not u:
+            return self.page("Not found", "<h1>No such unit</h1>", 404)
+        c = f"<input type='hidden' name='csrf' value='{s['csrf']}'>"
+        held = self.shop.unit_held(u["id"])
+        sel = lambda v: " selected" if u["status"] == v else ""
+        extra = "\n".join(f"{k}: {v}" for k, v in json.loads(u["extra"]))
+        out = [self.banner(msg), f"<h1>Unit {e(u['code'])}</h1><p>{e(MODELS[u['model']])}{'. A buyer is paying for this unit right now.' if held else ''}</p>",
+               f"<form method='post' action='/unit/{u['id']}/save' class='card'>{c}",
+               f"<label for='st'>Status</label><select id='st' name='status'><option value='draft'{sel('draft')}>Draft (hidden from the website)</option>"
+               f"<option value='for_sale'{sel('for_sale')}>For sale</option><option value='sold'{sel('sold')}>Sold</option></select>",
+               f"<label for='pr'>Price in USD (never shown to buyers)</label><input id='pr' name='price_usd' type='number' min='0.01' step='0.01' value='{u['price_usd']:.2f}'>",
+               f"<label for='hr'>Average hashrate</label><input id='hr' type='text' name='hashrate' value='{e(u['hashrate'])}' placeholder='for example 1.58 TH/s'>",
+               f"<label for='hw'>Hardware error rate</label><input id='hw' type='text' name='hw_errors' value='{e(u['hw_errors'])}' placeholder='for example 0.02%'>",
+               f"<label for='no'>Noise</label><input id='no' type='text' name='noise' value='{e(u['noise'])}' placeholder='for example 52 dB'>",
+               f"<label for='co'>Cosmetic condition</label><input id='co' type='text' name='cosmetic' value='{e(u['cosmetic'])}' placeholder='for example light scratches on the lid'>",
+               f"<label><input type='checkbox' name='cleaned' value='1'{' checked' if u['cleaned'] else ''}> Manually cleaned before shipping (fan blades and metal internal casing)</label>",
+               f"<label for='ex'>Extra details, one per line as Label: value</label><textarea id='ex' name='extra' rows='5' placeholder='Fan replaced: Yes'>{e(extra)}</textarea>",
+               "<p class='fine'>Every filled-in detail shows on this unit's page on the website. Empty ones are left off.</p><p><button>Save unit</button></p></form>"]
+        names = json.loads(u["photos"])
+        out.append(f"<h2>Photos</h2><div class='card'><p>The first photo is the one shown on the unit's card. Up to {MAX_PHOTOS} photos. "
+                   "Photos are shrunk in your browser before upload, and any location data inside them is removed.</p><div class='photos'>")
+        for i, n in enumerate(names):
+            out.append(f"<div class='ph'><img src='/photo/{e(n)}' alt='Photo {i + 1} of unit {e(u['code'])}'>"
+                       f"<form method='post' action='/unit/{u['id']}/photo-first' class='inline'>{c}<input type='hidden' name='name' value='{e(n)}'>"
+                       f"<button class='quiet'{' disabled' if i == 0 else ''}>{'Card photo' if i == 0 else 'Make card photo'}</button></form> "
+                       f"<form method='post' action='/unit/{u['id']}/photo-delete' class='inline'>{c}<input type='hidden' name='name' value='{e(n)}'>"
+                       "<button class='quiet'>Delete</button></form></div>")
+        out.append("</div>")
+        if len(names) < MAX_PHOTOS:
+            out.append(f"<label for='photo-input'>Add photos</label><input id='photo-input' type='file' accept='image/*' multiple "
+                       f"data-url='/unit/{u['id']}/photo' data-csrf='{s['csrf']}'><p class='fine' id='photo-status' role='status'></p>")
+        out.append("</div>")
+        out.append(f"<form method='post' action='/unit/{u['id']}/delete' class='card'>{c}<button class='quiet'>Delete this unit</button>"
+                   "<span class='fine'> Only possible when the unit has never had a real order.</span></form><script src='/static/admin.js' defer></script>")
+        self.page(f"Unit {u['code']}", "".join(out))
+
+    def upload_photo(self, path: str):
+        """One JPEG, sent by the page's own script. Answers in JSON."""
+        def answer(status, obj):
+            self.send_body(status, json.dumps(obj).encode(), "application/json")
+        s = self.session()
+        if not s or not secrets.compare_digest(self.headers.get("X-CSRF", ""), s["csrf"]):
+            self.close_connection = True
+            return answer(403, {"message": "Your session has ended. Sign in again."})
+        try:
+            uid = int(path[len("/unit/"):-len("/photo")])
+            self.shop.add_photo(uid, self.read_body(MAX_PHOTO_BYTES))
+            answer(201, {"ok": True})
+        except ShopError as err:
+            self.close_connection = True
+            answer(err.status, {"message": err.message})
+        except ValueError:
+            answer(404, {"message": "No such unit."})
+
     def settings_page(self, s, msg):
         g = self.shop.get
-        smtp, peg = g("smtp"), g("peg_usd")
+        smtp = g("smtp")
         desc = g("descriptor")
         out = [self.banner(msg), "<h1>Settings</h1>", f"<form method='post' action='/settings'><input type='hidden' name='csrf' value='{s['csrf']}'>",
                "<div class='card'><h2>Shop wallet key</h2>",
                f"<p>Current: <code>{e(desc) if desc else 'none yet'}</code></p>",
                "<label for='d'>New account public key (xpub) or receive descriptor</label><input id='d' type='text' name='descriptor' autocomplete='off'>",
                "<p class='fine'>Public keys only. Leave empty to keep the current one. Use a wallet account made only for the shop.</p></div>",
-               "<div class='card'><h2>Prices and rules</h2>"]
-        for m, title in MODELS.items():
-            out.append(f"<label for='p-{m}'>{e(title)} price in USD (never shown to buyers)</label><input id='p-{m}' name='peg-{m}' type='number' min='0.01' step='0.01' value='{e(peg[m])}'>")
+               "<div class='card'><h2>Order rules</h2><p class='fine'>Prices are set on each unit, under Units.</p>"]
         for key, label, lo, hi in (("lock_minutes", "Minutes a price is held", 5, 180), ("confirmations", "Confirmations before an order is paid", 1, 100),
-                                   ("max_per_order", "Most machines per order", 1, 50), ("retention_days", "Days after shipping before personal details are deleted", 1, 3650),
+                                   ("retention_days", "Days after shipping before personal details are deleted", 1, 3650),
                                    ("reuse_days", "Days before an unused address may be given out again", 1, 365)):
             out.append(f"<label for='{key}'>{label}</label><input id='{key}' name='{key}' type='number' min='{lo}' max='{hi}' value='{e(g(key))}'>")
         out.append(f"<label for='countries'>Countries shipped to, two-letter codes with commas</label><input id='countries' type='text' name='countries' value='{e(', '.join(g('countries')))}'></div>")
@@ -536,14 +703,7 @@ class AdminHandler(Quiet):
 
     def save_settings(self, f: dict) -> str:
         shop = self.shop
-        peg = dict(shop.get("peg_usd"))
-        for m in MODELS:
-            v = float(f.get(f"peg-{m}") or peg[m])
-            if not 0 < v <= 1_000_000:
-                raise ShopError("bad", "A price must be more than zero.")
-            peg[m] = v
-        shop.set("peg_usd", peg)
-        for key, lo, hi in (("lock_minutes", 5, 180), ("confirmations", 1, 100), ("max_per_order", 1, 50), ("retention_days", 1, 3650), ("reuse_days", 1, 365)):
+        for key, lo, hi in (("lock_minutes", 5, 180), ("confirmations", 1, 100), ("retention_days", 1, 3650), ("reuse_days", 1, 365)):
             v = int(f.get(key) or shop.get(key))
             if not lo <= v <= hi:
                 raise ShopError("bad", f"{key.replace('_', ' ')} must be from {lo} to {hi}.")
@@ -579,7 +739,8 @@ class AdminHandler(Quiet):
 # --------------------------------------------------------------------------------------------- running
 
 def make_servers(shop: Shop, host: str, public_port: int, admin_port: int, data_dir: str):
-    pub = type("Public", (PublicHandler,), {"shop": shop, "read_limit": Limiter(120, 60), "create_limit": Limiter(5, 600)})
+    pub = type("Public", (PublicHandler,), {"shop": shop, "read_limit": Limiter(600, 60), "photo_limit": Limiter(3000, 60),
+                                            "create_limit": Limiter(5, 600)})
     adm = type("Admin", (AdminHandler,), {"shop": shop, "data_dir": data_dir, "sessions": {}, "login_limit": Limiter(8, 600)})
     return ThreadingHTTPServer((host, public_port), pub), ThreadingHTTPServer((host, admin_port), adm)
 

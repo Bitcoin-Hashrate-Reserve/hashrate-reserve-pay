@@ -4,8 +4,8 @@ The payment service behind hashrate-reserve.shop. It holds a public key only and
 
 ## What you get on StartOS
 
-- **Shop Checkout:** what the storefront talks to. It answers three things only: create an order, read one order's status, and read stock. This is the interface to publish through StartTunnel.
-- **Admin:** your private screen for orders, stock, shipping and settings, behind one password. Keep it on your home network and Tor. Never give it a public domain.
+- **Shop Checkout:** what the storefront talks to. It answers three things only: create an order, read one order's status, and read the units for sale with their photos. This is the interface to publish through StartTunnel.
+- **Admin:** your private screen for orders, units, shipping and settings, behind one password. Keep it on your home network and Tor. Never give it a public domain.
 - **Health checks** on this page: whether the checkout answers, and whether the shop is open.
 
 ## Getting set up
@@ -23,3 +23,13 @@ The payment service behind hashrate-reserve.shop. It holds a public key only and
 - Refunds are sent by hand from your own wallet. The admin screen only records them.
 - Buyers' names, addresses and emails are deleted a set number of days after an order ships.
 - Everything is stored in this service's volume and is included in StartOS backups.
+
+## Units
+
+Every machine is listed as its own unit, under **Units** in Admin.
+
+- **Add a unit:** pick the model and a price in USD. The price is never shown to buyers. The website shows only the live XBT amount.
+- **Details:** average hashrate, hardware error rate, noise, cosmetic condition, whether you manually cleaned it (fan blades and metal internal casing), and any extra details you type as `Label: value`, one per line.
+- **Photos:** up to 8 per unit. They are shrunk in your browser before upload and any location data inside them is removed. The first photo is the one on the unit's card.
+- **Status:** Draft is hidden from the website. For sale is listed. A unit turns to Sold by itself when its order is paid. If you cancel or refund a paid order, the unit goes back to Draft so you decide whether to list it again.
+- One unit per order. While a buyer is paying for a unit, the website shows it as Reserved.
