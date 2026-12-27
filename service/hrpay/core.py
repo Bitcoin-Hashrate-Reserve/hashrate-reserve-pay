@@ -50,6 +50,7 @@ DEFAULTS = {
     "hourly_order_cap": 30,
     "smtp": {"host": "", "port": 465, "user": "", "password": "", "from": ""},
     "mail_hook": {"url": "", "secret": ""},
+    "alert_to": [],
 }
 
 
@@ -194,6 +195,10 @@ CREATE INDEX IF NOT EXISTS orders_state ON orders (state);
 CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY, order_id INTEGER, kind TEXT NOT NULL DEFAULT '', to_addr TEXT, subject TEXT, body TEXT, html TEXT,
     created INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_try INTEGER, sent_at INTEGER, error TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS notices (
+    id INTEGER PRIMARY KEY, order_id INTEGER, level TEXT NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL,
+    created INTEGER NOT NULL, posted_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS units (
   id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, model TEXT NOT NULL, price_usd REAL NOT NULL,
@@ -644,6 +649,7 @@ class Shop:
             self._created.append(t)
             order = self.order_by_id(oid)
         self.send_order_email(order, "created")
+        self.notify_owner(order, "new")
         return self.public_view(order)
 
     def order_by_id(self, oid: int):
@@ -797,13 +803,14 @@ class Shop:
             (t - keep, t - 7 * 86400))
         # Finished and abandoned emails are forgotten on the same schedule.
         self.db.execute("DELETE FROM outbox WHERE created < ? AND (sent_at IS NOT NULL OR next_try IS NULL)", (t - keep,))
+        self.db.execute("DELETE FROM notices WHERE created < ?", (t - keep,))
         return cur.rowcount
 
     def summary(self) -> dict:
         count = lambda where: self.db.execute(f"SELECT COUNT(*) AS n FROM orders WHERE {where}").fetchone()["n"]
         return {"node_error": self.node_error if now() - self.node_ok_at > 180 else "", "reason": self.open_reason(),
                 "to_ship": count("state = 'paid' AND test = 0"), "attention": count("state = 'attention'"),
-                "waiting": count("state IN ('waiting', 'seen')"),
+                "waiting": count("state IN ('waiting', 'seen')"), "alert_problem": self.alert_problem(),
                 "for_sale": self.db.execute("SELECT COUNT(*) AS n FROM units WHERE status = 'for_sale'").fetchone()["n"],
                 "mail_retrying": self.db.execute("SELECT COUNT(*) AS n FROM outbox WHERE sent_at IS NULL AND next_try IS NOT NULL AND attempts > 0").fetchone()["n"],
                 "mail_failed": self.db.execute("SELECT COUNT(*) AS n FROM outbox WHERE sent_at IS NULL AND next_try IS NULL").fetchone()["n"]}
@@ -1014,14 +1021,83 @@ class Shop:
 <tr><td style="background:{ink};padding:20px 28px;{font}font-size:14px;line-height:1.5;color:#ECEBE8"><strong style="color:#FFFFFF">{shop}</strong><br>Mining machines for Bitcoin on BLAKE2b, paid in XBT.</td></tr>
 </table></td></tr></table></body></html>"""
 
+    # ---- alerts to the owner
+
+    def alert_addresses(self) -> list:
+        """Where order alerts go: the alert addresses if any are set, or else the shop's own address."""
+        own = (self.get("smtp") or {}).get("from")
+        return list(self.get("alert_to") or []) or ([own] if own else [])
+
+    def alert_problem(self) -> str:
+        """Why no alert email would reach the owner right now, or an empty string when all is well."""
+        if not self.mail_ready():
+            return "No email method is set up, so no order alerts are emailed to you."
+        if not self.alert_addresses():
+            return "No alert address is set, so no order alerts are emailed to you."
+        return ""
+
     def notify_owner(self, o, kind: str) -> None:
-        to = (self.get("smtp") or {}).get("from")
-        if not to or not o or o["test"]:
+        """Tells the owner about an order in two ways: an email, and a notice for the StartOS notifications panel.
+        Neither one holds the buyer's name, address or email."""
+        if not o:
             return
-        what = "A paid order is ready to ship" if kind == "paid" else f"An order needs attention ({o['reason']})"
-        self._send_async(to, f"{self.get('shop_name')}: {what.lower()}",
-                         f"{what}.\n\nOrder {o['id']}: {item_text(o)}, "
-                         f"{fmt_xbt(o['amount_sats'])} XBT.\nOpen the admin screen for details.\n", order_id=o["id"], kind="owner")
+        level, title, lede, todo = {
+            "new": ("info", "New order placed", "A buyer has placed an order and has the payment details. It is not paid yet.",
+                    f"Nothing to do yet. The price is held for {int(self.get('lock_minutes'))} minutes, and you get another alert when it is paid."),
+            "paid": ("success", "Paid order ready to ship", "The payment is confirmed.",
+                     "Pack it, ship it, then open the order in Admin and add the tracking number."),
+            "attention": ("warning", "Order needs attention",
+                          "The payment arrived after the order had expired." if o["reason"] == "late"
+                          else "The confirmed payment is less than the amount due.",
+                          "Open the order in Admin and decide what to do with it."),
+        }[kind]
+        if o["test"]:
+            title = f"Test: {title[0].lower()}{title[1:]}"
+        rows = [("Order", f"#{o['id']}"), ("Item", item_text(o)), ("Amount", f"{fmt_xbt(o['amount_sats'])} XBT")]
+        if kind == "attention":
+            rows.append(("Received", f"{fmt_xbt(o['seen_sats'])} XBT"))
+        self._alert(level, title, lede, rows, todo, o["id"], f"owner_{kind}")
+
+    def test_alert(self) -> None:
+        self._alert("info", "Test alert", "This is how you will hear about orders.",
+                    [("Email", "works, if you are reading this in your inbox"), ("StartOS", "shows the same alert under Notifications")],
+                    "Nothing to do.", None, "owner_test")
+
+    def _alert(self, level: str, title: str, lede: str, rows: list, todo: str, order_id, kind: str) -> None:
+        facts = ", ".join(v for k, v in rows if k in ("Item", "Amount", "Received"))
+        with self.lock:
+            self.db.execute("INSERT INTO notices (order_id, level, title, message, created) VALUES (?, ?, ?, ?, ?)",
+                            (order_id, level, f"{title} (#{order_id})" if order_id else title,
+                             f"{facts}. {lede} {todo}" if facts else f"{lede} {todo}", now()))
+        subject = f"{title}: {dict(rows)['Item']}" if order_id else f"{title} from {self.get('shop_name')}"
+        body = f"{lede}\n\n" + "\n".join(f"{k}: {v}" for k, v in rows) + f"\n\n{todo}\n"
+        page = self._alert_html(title, lede, rows, todo)
+        for to in self.alert_addresses():
+            self._send_async(to, subject, body, page, order_id=order_id, kind=kind)
+
+    def _alert_html(self, title: str, lede: str, rows: list, todo: str) -> str:
+        x = _html.escape
+        font = "font-family:Helvetica,Arial,sans-serif;"
+        facts = "".join(
+            f'<tr><td style="padding:10px 0;border-bottom:1px solid #D9D6D1;{font}font-size:15px;color:#55524E">{x(k)}</td>'
+            f'<td align="right" style="padding:10px 0;border-bottom:1px solid #D9D6D1;{font}font-size:15px;font-weight:600;color:#1C1B1A">{x(v)}</td></tr>'
+            for k, v in rows)
+        return (f'<!DOCTYPE html><html><body style="margin:0;padding:24px 12px;background:#F6F5F3">'
+                f'<table role="presentation" align="center" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#FFFFFF;border-top:5px solid #9B091C">'
+                f'<tr><td style="padding:24px 26px;{font}"><p style="margin:0 0 4px;font-size:14px;color:#55524E">{x(self.get("shop_name"))} order alert</p>'
+                f'<h1 style="margin:0 0 8px;font-size:26px;line-height:1.2;color:#1C1B1A">{x(title)}</h1>'
+                f'<p style="margin:0 0 16px;font-size:16px;line-height:1.5;color:#55524E">{x(lede)}</p>'
+                f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0">{facts}</table>'
+                f'<p style="margin:18px 0 0;font-size:16px;line-height:1.5;color:#1C1B1A"><b>What to do:</b> {x(todo)}</p>'
+                f'</td></tr></table></body></html>')
+
+    def notices(self) -> list:
+        """Alerts StartOS has not shown yet, oldest first."""
+        rows = self.db.execute("SELECT id, level, title, message FROM notices WHERE posted_at IS NULL ORDER BY id LIMIT 20").fetchall()
+        return [dict(r) for r in rows]
+
+    def notice_posted(self, notice_id: int) -> None:
+        self.db.execute("UPDATE notices SET posted_at = ? WHERE id = ? AND posted_at IS NULL", (now(), notice_id))
 
 
 # Seconds to wait before each further try of an email that failed: about a day in all, then it is given up.

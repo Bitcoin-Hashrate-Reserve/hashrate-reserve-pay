@@ -547,6 +547,87 @@ class Safety(Base):
         self.assertFalse(check_password("x", "garbage"))
 
 
+class Alerts(Base):
+    def setUp(self):
+        super().setUp()
+        self.shop.set("alert_to", ["me@example.com"])
+
+    def alerts(self):
+        for _ in range(100):  # emails go out in the background
+            if not self.shop.db.execute("SELECT 1 FROM outbox WHERE sent_at IS NULL").fetchone():
+                break
+            time.sleep(0.01)
+        return [m for m in self.mail if m[0] == "me@example.com"]
+
+    def test_owner_hears_about_a_new_order_and_again_when_it_is_paid(self):
+        v = self.order()
+        a = self.alerts()
+        self.assertEqual([m[1] for m in a], ["New order placed: Goldshell KD-Box, unit KD-001"])
+        self.assertEqual([(n["level"], n["title"]) for n in self.shop.notices()], [("info", "New order placed (#1)")])
+        tx = self.node.pay(v["address"], 4 * core.SATS)
+        self.shop.tick()
+        self.assertEqual(len(self.alerts()), 1)                   # payment seen: no alert until it is confirmed
+        self.node.confirm(tx, 2)
+        self.shop.tick()
+        self.shop.tick()                                          # a second look must not alert twice
+        self.assertEqual([m[1] for m in self.alerts()][1:], ["Paid order ready to ship: Goldshell KD-Box, unit KD-001"])
+        self.assertEqual([n["title"] for n in self.shop.notices()], ["New order placed (#1)", "Paid order ready to ship (#1)"])
+
+    def test_owner_hears_about_late_and_short_payments(self):
+        v = self.order()
+        self.node.pay(v["address"], 3 * core.SATS, confirmations=2)
+        self.shop.tick()
+        self.shop.tick()
+        w = self.order(unit="KD-002")
+        self.shop.db.execute("UPDATE orders SET expires = ? WHERE token = ?", (core.now() - 1, w["token"]))
+        self.shop.tick()
+        self.node.pay(w["address"], 4 * core.SATS, confirmations=2)
+        self.shop.tick()
+        got = [m for m in self.alerts() if m[1].startswith("Order needs attention")]
+        self.assertEqual(len(got), 2)
+        self.assertIn("less than the amount due", got[0][2])
+        self.assertIn("3.00000000 XBT", got[0][2])
+        self.assertIn("after the order had expired", got[1][2])
+        self.assertEqual([n["level"] for n in self.shop.notices()].count("warning"), 2)
+
+    def test_alerts_never_hold_the_buyers_details(self):
+        v = self.order()
+        self.node.pay(v["address"], 4 * core.SATS, confirmations=2)
+        self.shop.tick()
+        text = json.dumps([m[1:] for m in self.alerts()]) + json.dumps(self.shop.notices())
+        for secret in ("Pat Buyer", "1 Main St", "pat@example.com", "62701", v["token"], v["address"]):
+            self.assertNotIn(secret, text)
+
+    def test_test_orders_alert_too_and_say_so(self):
+        self.shop.create_order({**BUYER, "unit": "KD-003"}, test=True)
+        self.assertEqual([m[1] for m in self.alerts()], ["Test: new order placed: Goldshell KD-Box, unit KD-003"])
+
+    def test_every_alert_address_gets_its_own_email(self):
+        self.shop.set("alert_to", ["me@example.com", "other@example.com"])
+        self.order()
+        self.alerts()
+        self.assertEqual(sorted(m[0] for m in self.mail), ["me@example.com", "other@example.com", "pat@example.com"])
+
+    def test_missing_setup_is_reported(self):
+        self.shop.set("alert_to", [])
+        self.shop.mailer = self.shop._send_mail                   # the real sender, with nothing set up
+        self.assertIn("No email method", self.shop.summary()["alert_problem"])
+        self.shop.set("mail_hook", {"url": "https://script.google.com/macros/s/x/exec", "secret": "s"})
+        self.assertIn("No alert address", self.shop.summary()["alert_problem"])
+        self.shop.set("smtp", {"from": "shop@example.com"})
+        self.assertEqual((self.shop.summary()["alert_problem"], self.shop.alert_addresses()), ("", ["shop@example.com"]))
+        self.shop.set("alert_to", ["me@example.com"])
+        self.assertEqual(self.shop.alert_addresses(), ["me@example.com"])
+
+    def test_notices_wait_until_startos_has_shown_them(self):
+        self.shop.test_alert()
+        n = self.shop.notices()
+        self.assertEqual([x["title"] for x in n], ["Test alert"])
+        self.assertEqual(self.shop.notices(), n)                  # still there: StartOS may have been restarting
+        self.shop.notice_posted(n[0]["id"])
+        self.assertEqual(self.shop.notices(), [])
+
+
 class Http(Base):
     def setUp(self):
         super().setUp()
@@ -594,6 +675,24 @@ class Http(Base):
         self.assertNotIn(b"GPS", body)
         for path in ("/v1/photos/../shop.db", "/v1/photos/auth.json", "/v1/photos/" + "0" * 24 + ".jpg", "/v1/photos/"):
             self.assertEqual(self.req(self.base + path)[0], 404, path)
+
+    def test_startos_notices_are_for_this_container_only(self):
+        self.shop.test_alert()
+        n = json.loads(self.req(self.admin + "/api/notices")[2])
+        self.assertEqual(n[0]["title"], "Test alert")
+        for path in ("/api/notices", f"/api/notices/{n[0]['id']}"):
+            self.assertEqual(self.req(self.base + path)[0], 404)                                    # never on the public address
+        self.assertEqual(self.req(self.admin + "/api/notices/x", raw=b"", method="POST")[0], 404)
+        from hrpay.web import AdminHandler
+        real, AdminHandler.is_loopback = AdminHandler.is_loopback, lambda self: False                # as a browser on the network would be
+        try:
+            self.assertEqual(self.req(self.admin + "/api/notices")[0], 404)
+            self.assertEqual(self.req(self.admin + f"/api/notices/{n[0]['id']}", raw=b"", method="POST")[0], 404)
+        finally:
+            AdminHandler.is_loopback = real
+        self.assertEqual(len(self.shop.notices()), 1)
+        self.assertEqual(self.req(self.admin + f"/api/notices/{n[0]['id']}", raw=b"", method="POST")[0], 200)
+        self.assertEqual(self.shop.notices(), [])
 
     def test_other_websites_are_refused(self):
         self.assertEqual(self.req(self.base + "/v1/status", headers={"Origin": "https://evil.example"})[0], 403)
@@ -682,6 +781,18 @@ class Http(Base):
         self.assertIn("Saved.", page)
         self.assertNotIn("price in USD", page)                   # prices live on units now
         self.assertEqual(self.shop.get("countries"), ["US", "CA"])
+        base = {"countries": "US", "site_url": "https://hashrate-reserve.shop", "smtp_from": "",
+                "hook_url": "https://script.google.com/macros/s/x/exec"}
+        self.assertIn("No email method is set up", get("/"))
+        post("/settings", csrf=csrf, **base)
+        self.assertIn("No alert address is set", get("/"))        # said on the Orders screen until it is fixed
+        self.assertIn("No alert address is set", get("/settings"))
+        self.assertIn("1 to 3 email addresses", post("/settings", csrf=csrf, alert_to="me@example.com, nope", **base))
+        page = post("/settings", csrf=csrf, alert_to="me@example.com, two@example.com", **base)
+        self.assertIn("Alerts are emailed to me@example.com, two@example.com", page)
+        self.assertNotIn("No alert address is set", get("/"))
+        self.assertIn("Test alert on its way to me@example.com", post("/test-alert", csrf=csrf))
+        self.assertIn("Alert to you: new order", post("/test", unit="KD-004", email="me@example.com", csrf=csrf))
         post("/pause", paused="1", csrf=csrf)
         self.assertEqual(self.shop.status()["reason"], "paused")
 

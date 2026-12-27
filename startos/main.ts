@@ -23,6 +23,15 @@ type Summary = {
   to_ship: number
   attention: number
   waiting: number
+  alert_problem: string
+}
+
+// An alert the service wants shown in the StartOS notifications panel.
+type Notice = {
+  id: number
+  level: 'success' | 'info' | 'warning' | 'error'
+  title: string
+  message: string
 }
 
 const readSummary = async (): Promise<Summary | null> => {
@@ -31,6 +40,33 @@ const readSummary = async (): Promise<Summary | null> => {
     return res.ok ? ((await res.json()) as Summary) : null
   } catch {
     return null
+  }
+}
+
+// Alerts already shown, so that none shows twice if the service cannot be told.
+const shown = new Set<number>()
+
+const postNotices = async (
+  effects: Parameters<typeof sdk.notification.create>[0],
+): Promise<void> => {
+  const base = `http://127.0.0.1:${adminPort}/api/notices`
+  try {
+    const res = await fetch(base)
+    if (!res.ok) return
+    for (const n of (await res.json()) as Notice[]) {
+      if (!shown.has(n.id)) {
+        await sdk.notification.create(effects, {
+          level: n.level,
+          title: n.title,
+          message: n.message,
+        })
+        shown.add(n.id)
+      }
+      await fetch(`${base}/${n.id}`, { method: 'POST' })
+    }
+  } catch (e) {
+    // The alert stays on the service's list and is tried again at the next check.
+    console.error('order alert not shown yet:', e)
   }
 }
 
@@ -121,12 +157,29 @@ export const main = sdk.setupMain(async ({ effects }) => {
               result: 'failure',
               message: i18n('Closed: the XBT price is unavailable'),
             }
-          const parts = [`${s.to_ship} to ship`, `${s.waiting} waiting`]
-          if (s.attention) parts.push(`${s.attention} need attention`)
-          return {
-            result: 'success',
-            message: `Open for orders. ${parts.join(', ')}`,
-          }
+          return { result: 'success', message: i18n('Open for orders') }
+        },
+      },
+      requires: ['primary'],
+    })
+    .addHealthCheck('orders', {
+      ready: {
+        display: i18n('Orders'),
+        fn: async () => {
+          await postNotices(effects)
+          const s = await readSummary()
+          if (!s)
+            return {
+              result: 'failure',
+              message: i18n('The service did not answer'),
+            }
+          const parts = [
+            `${s.to_ship} to ship`,
+            `${s.waiting} waiting for payment`,
+          ]
+          if (s.attention) parts.unshift(`${s.attention} need attention`)
+          if (s.alert_problem) parts.push(s.alert_problem)
+          return { result: 'success', message: parts.join(', ') }
         },
       },
       requires: ['primary'],

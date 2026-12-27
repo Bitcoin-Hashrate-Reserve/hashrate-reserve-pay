@@ -15,7 +15,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .core import (DEFAULTS, MAX_PHOTO_BYTES, MAX_PHOTOS, MODELS, Shop, ShopError, check_password, fmt_xbt, item_text,
+from .core import (DEFAULTS, EMAIL_RE, MAX_PHOTO_BYTES, MAX_PHOTOS, MODELS, Shop, ShopError, check_password, fmt_xbt, item_text,
                    load_password_hash, now)
 
 MAX_BODY = 8 * 1024
@@ -324,6 +324,10 @@ class AdminHandler(Quiet):
                 if not self.is_loopback():
                     return self.send_body(404, b"", "text/plain")
                 return self.send_body(200, json.dumps(self.shop.summary()).encode(), "application/json")
+            if path == "/api/notices":  # alerts for the StartOS notifications panel, same rule
+                if not self.is_loopback():
+                    return self.send_body(404, b"", "text/plain")
+                return self.send_body(200, json.dumps(self.shop.notices()).encode(), "application/json")
             if path == "/login":
                 return self.login_page()
             s = self.session()
@@ -357,6 +361,12 @@ class AdminHandler(Quiet):
             path = urllib.parse.urlsplit(self.path).path
             if path.startswith("/unit/") and path.endswith("/photo"):
                 return self.upload_photo(path)
+            if path.startswith("/api/notices/"):
+                if not self.is_loopback() or not path[len("/api/notices/"):].isdigit():
+                    self.close_connection = True
+                    return self.send_body(404, b"", "text/plain")
+                self.shop.notice_posted(int(path[len("/api/notices/"):]))
+                return self.send_body(200, b'{"ok":true}', "application/json")
             f = self.form()
             if path == "/login":
                 return self.login(f)
@@ -389,6 +399,12 @@ class AdminHandler(Quiet):
                 elif path == "/settings":
                     back = "/settings"
                     msg = self.save_settings(f)
+                elif path == "/test-alert":
+                    back = "/settings"
+                    self.shop.test_alert()
+                    problem = self.shop.alert_problem()
+                    msg = ("Test alert sent to StartOS only. " + problem if problem else
+                           f"Test alert on its way to {', '.join(self.shop.alert_addresses())}, and to Notifications in StartOS within a minute.")
                 elif path == "/test-email":
                     back = "/settings"
                     to = f.get("to", "").strip()
@@ -483,6 +499,8 @@ class AdminHandler(Quiet):
         out = [self.banner(msg), f"<h1>Orders</h1><p class='{'ok' if not sm['reason'] else 'bad'}'><b>{e(state)}</b>"]
         if sm["mail_retrying"] or sm["mail_failed"]:
             out.append(f"<br>Email: {sm['mail_retrying']} waiting to be tried again, {sm['mail_failed']} given up. Open the order to see which.")
+        if sm["alert_problem"]:
+            out.append(f"<br><b>{e(sm['alert_problem'])}</b> <a href='/settings#alerts'>Fix this in Settings</a>")
         if sm["node_error"]:
             out.append(f"<br>Node: {e(sm['node_error'])}")
         try:
@@ -536,7 +554,8 @@ class AdminHandler(Quiet):
                f"<tr><th>Buyer's link</th><td><code>{e(self.shop.get('site_url'))}/order/?id={e(o['token'])}</code></td></tr></table>"]
         log = self.shop.mail_log(o["id"])
         if log:
-            names = {"created": "Payment details", "paid": "Payment received", "shipped": "Shipped", "owner": "Notice to you"}
+            names = {"created": "Payment details", "paid": "Payment received", "shipped": "Shipped", "owner": "Notice to you",
+                     "owner_new": "Alert to you: new order", "owner_paid": "Alert to you: ready to ship", "owner_attention": "Alert to you: needs attention"}
             out.append("<h2>Emails</h2><table><tr><th>Email</th><th>Status</th></tr>")
             for m in log:
                 if m["sent_at"]:
@@ -678,10 +697,19 @@ class AdminHandler(Quiet):
         out.append("<div class='card'><h2>Website</h2>"
                    f"<label for='site'>Storefront address</label><input id='site' type='text' name='site_url' value='{e(g('site_url'))}'>"
                    "<p class='fine'>Only this website may place orders, and order emails link to it.</p></div>")
+        problem = self.shop.alert_problem()
+        going = ", ".join(self.shop.alert_addresses())
+        out.append("<div class='card' id='alerts'><h2>Order alerts to you</h2>"
+                   "<p>You get an alert when an order is placed, when it is paid and ready to ship, and when it needs attention. "
+                   "Each alert is emailed, and it also shows under Notifications in StartOS.</p>"
+                   + (f"<p class='bad'>{e(problem)}</p>" if problem else f"<p class='ok'>Alerts are emailed to {e(going)}.</p>") +
+                   f"<label for='al'>Send order alerts to</label><input id='al' type='text' name='alert_to' value='{e(', '.join(g('alert_to')))}' placeholder='you@example.com'>"
+                   "<p class='fine'>Use an address you read on your phone, and not the shop address itself: Gmail can leave mail you send to yourself out of the inbox. "
+                   "Up to 3 addresses, with commas. Alerts never hold the buyer's name or address.</p></div>")
         hook = g("mail_hook")
-        out.append("<div class='card'><h2>Order emails</h2>"
+        out.append("<div class='card'><h2>Order emails to buyers</h2>"
                    f"<label for='sf'>Your shop email address</label><input id='sf' type='email' name='smtp_from' value='{e(smtp.get('from'))}'>"
-                   "<p class='fine'>Alerts about paid orders are sent to this address.</p>"
+                   "<p class='fine'>Buyers see this address as the sender.</p>"
                    "<h2>Method 1: Google Apps Script</h2>"
                    "<p>Sends through your Google Workspace account over an ordinary secure web request. Use this when your server's provider blocks the mail ports.</p>"
                    "<ol><li>Signed in to your Workspace account, open script.google.com and start a new project.</li>"
@@ -697,6 +725,9 @@ class AdminHandler(Quiet):
                    f"<label for='su'>User name (leave empty for a relay that needs none)</label><input id='su' type='text' name='smtp_user' value='{e(smtp.get('user'))}' autocomplete='off'>"
                    f"<label for='sw'>Password</label><input id='sw' type='password' name='smtp_password' autocomplete='new-password' placeholder='{'saved, leave empty to keep' if smtp.get('password') else ''}'>"
                    "<p class='fine'>Leave both methods empty to send no emails.</p></div><p><button>Save settings</button></p></form>")
+        out.append(f"<form method='post' action='/test-alert' class='card'><input type='hidden' name='csrf' value='{s['csrf']}'>"
+                   "<h2>Send a test alert</h2><p>Save your settings first. Sends one alert to your alert address and to Notifications in StartOS.</p>"
+                   "<p><button class='quiet'>Send test alert</button></p></form>")
         out.append(f"<form method='post' action='/test-email' class='card'><input type='hidden' name='csrf' value='{s['csrf']}'>"
                    "<h2>Send a test email</h2><p>Save your settings first. The result shows at the top of this page.</p>"
                    "<label for='te'>Send to</label><input id='te' type='email' name='to' required> <button class='quiet'>Send test email</button></form>")
@@ -741,6 +772,10 @@ class AdminHandler(Quiet):
         if not smtp["user"]:
             smtp["password"] = ""
         shop.set("smtp", smtp)
+        alert_to = [a.strip() for a in f.get("alert_to", "").split(",") if a.strip()]
+        if len(alert_to) > 3 or any(not EMAIL_RE.match(a) or len(a) > 254 for a in alert_to):
+            raise ShopError("bad", "Order alerts can go to 1 to 3 email addresses, with commas between them.")
+        shop.set("alert_to", alert_to)
         url = f.get("hook_url", "").strip()
         if url and not (url.startswith("https://script.google.com/macros/s/") and url.endswith("/exec")):
             raise ShopError("bad", "The Web app URL must start with https://script.google.com/macros/s/ and end with /exec.")

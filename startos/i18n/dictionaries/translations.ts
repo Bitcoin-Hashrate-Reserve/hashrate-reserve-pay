@@ -23,6 +23,8 @@ export default {
     18: 'Cerrado: el precio de XBT no está disponible',
     19: 'El servicio de pagos vigila los pagos mediante un monedero de solo lectura en su nodo Bitcoin, que debe seguir la cadena BLAKE2b.',
     20: 'El servicio de pagos guarda su monedero de solo lectura en el nodo, por lo que el monedero del nodo debe estar activado.',
+    21: 'Abierto para pedidos',
+    22: 'Pedidos',
   },
   de_DE: {
     0: 'Shop-Kasse',
@@ -46,6 +48,8 @@ export default {
     18: 'Geschlossen: Der XBT-Preis ist nicht verfügbar',
     19: 'Der Zahlungsdienst überwacht Zahlungen über eine Watch-only-Wallet in Ihrem Bitcoin-Node, der der BLAKE2b-Chain folgen muss.',
     20: 'Der Zahlungsdienst hält seine Watch-only-Wallet im Node, daher muss die Wallet des Nodes eingeschaltet sein.',
+    21: 'Offen für Bestellungen',
+    22: 'Bestellungen',
   },
   pl_PL: {
     0: 'Kasa sklepu',
@@ -69,6 +73,8 @@ export default {
     18: 'Zamknięte: cena XBT jest niedostępna',
     19: 'Usługa płatności obserwuje płatności przez portfel tylko do podglądu w Twoim węźle Bitcoin, który musi podążać za łańcuchem BLAKE2b.',
     20: 'Usługa płatności trzyma swój portfel tylko do podglądu w węźle, więc portfel węzła musi być włączony.',
+    21: 'Otwarte na zamówienia',
+    22: 'Zamówienia',
   },
   fr_FR: {
     0: 'Paiement de la boutique',
@@ -92,5 +98,7 @@ export default {
     18: 'Fermé : le prix du XBT est indisponible',
     19: 'Le service de paiement surveille les paiements via un portefeuille en lecture seule dans votre nœud Bitcoin, qui doit suivre la chaîne BLAKE2b.',
     20: 'Le service de paiement conserve son portefeuille en lecture seule dans le nœud ; le portefeuille du nœud doit donc être activé.',
+    21: 'Ouvert aux commandes',
+    22: 'Commandes',
   },
 } satisfies Record<string, LangDict>

@@ -37,3 +37,12 @@ Every machine is listed as its own unit, under **Units** in Admin.
 ## Order emails
 
 Every order email goes into an outbox first. If the mail service does not accept it, the service tries again by itself: after 20 seconds, 1 minute, 3 minutes, 10 minutes, and then at longer gaps for about a day. Open an order in Admin to see its **Emails** table: each email shows Sent, Not sent yet (with the reason and the next try), or Not sent (given up). The Orders screen shows a line when any email is waiting or has been given up. The text of an email is deleted from the outbox as soon as it is sent.
+
+## Order alerts to you
+
+You are told about an order three times at most: when it is placed, when it is paid and ready to ship, and when it needs attention (a late or short payment).
+
+- **By email**, to the address under **Order alerts to you** in Settings. Use an address you read on your phone, and not the shop address itself: Gmail can leave mail you send to yourself out of the inbox. Alerts use the same outbox as order emails, so a failed one is tried again.
+- **In StartOS**, under Notifications, within about a minute. The service's own page also has an **Orders** health check with how many orders are waiting, to ship, or need attention.
+
+Alerts never hold the buyer's name, address or email. Use **Send test alert** in Settings to check both. Test orders alert you too, and say Test in the title.

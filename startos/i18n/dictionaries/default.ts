@@ -31,6 +31,10 @@ const dict = {
   // dependencies.ts
   'The payment service watches for payments through a watch-only wallet in your Bitcoin node, which must follow the BLAKE2b chain.': 19,
   'The payment service keeps its watch-only wallet in the node, so the node’s wallet must be on.': 20,
+
+  // main.ts, order alerts
+  'Open for orders': 21,
+  Orders: 22,
 } as const
 
 /**
