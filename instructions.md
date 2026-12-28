@@ -4,7 +4,7 @@ The payment service behind hashrate-reserve.shop. It holds a public key only and
 
 ## What you get on StartOS
 
-- **Shop Checkout:** what the storefront talks to. It answers three things only: create an order, read one order's status, and read the units for sale with their photos. This is the interface to publish through StartTunnel.
+- **Shop Checkout:** what the storefront talks to. It does four things only: create an order, read one order's status, read the units for sale with their photos, and count visits to the storefront. This is the interface to publish through StartTunnel.
 - **Admin:** your private screen for orders, units, shipping and settings, behind one password. Keep it on your home network and Tor. Never give it a public domain.
 - **Health checks** on this page: whether the checkout answers, and whether the shop is open.
 
@@ -46,3 +46,18 @@ You are told about an order three times at most: when it is placed, when it is p
 - **In StartOS**, under Notifications, within about a minute. The service's own page also has an **Orders** health check with how many orders are waiting, to ship, or need attention.
 
 Alerts never hold the buyer's name, address or email. Use **Send test alert** in Settings to check both. Test orders alert you too, and say Test in the title.
+
+## Analytics
+
+The **Analytics** screen in Admin shows, for today, 7 days, 30 days, 90 days or 12 months:
+
+- **Traffic:** visits over time, in your browser's own time zone.
+- **From visit to sale:** how many visits opened a unit's page, opened checkout, started the form, placed an order and paid, and where most of them stop.
+- **Orders left unpaid:** buyers who got payment details and did not pay before the price hold ended.
+- **Interest in each unit, Pages, Most clicked, and Where visits come from.**
+
+The service counts visits itself. No outside company is involved. It keeps the page, the hour, the site that linked to yours, phone or computer, and a random number for each visit. It never keeps a network address or anything a buyer types. An order is tied to its visit only until the order is paid or ends. Counts are deleted after 13 months.
+
+- **Leave yourself out:** open the storefront's Privacy page in each browser you use and click **Do not count my visits**.
+- **See where a link was shared:** apps such as Discord do not say where a visitor came from. Add a tag to the link you post, for example `https://hashrate-reserve.shop/?utm_source=discord`.
+- Visits are not counted while this service is off.

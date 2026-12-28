@@ -17,6 +17,7 @@ from hrpay.core import NodeRpc, RpcError, Shop, ShopError, check_password, clean
 from hrpay.web import make_servers
 
 ORIGIN = "https://hashrate-reserve.shop"
+BROWSER = "Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 Version/19.0 Mobile/15E148 Safari/604.1"
 XPUB = "xpub" + "6CUGRUonZSQ4TWtTMmzXdrXDtypWKiKrhko4egpiMZbpiaQL2jkwSB1icqYh2cfDfVxdx4df189oLKnC5fSwqPfgyP3hooxujYzAu3fDVmz"
 BUYER = {"unit": "KD-001", "name": "Pat Buyer", "line1": "1 Main St", "city": "Springfield",
          "region": "IL", "postal": "62701", "country": "US", "email": "pat@example.com"}
@@ -628,6 +629,141 @@ class Alerts(Base):
         self.assertEqual(self.shop.notices(), [])
 
 
+class VisitCounting(Base):
+    V = "0123456789abcdef" * 2
+
+    def hit(self, page="/", kind="view", v=None, agent=None, **more):
+        return self.shop.visits.record({"v": v or self.V, "k": kind, "p": page, **more}, BROWSER if agent is None else agent)
+
+    def funnel(self, period="7"):
+        return [s["n"] for s in self.shop.visits.report(period)["funnel"]]
+
+    def test_a_visit_moves_down_the_funnel_and_is_counted_once_per_step(self):
+        self.hit(); self.hit(); self.hit("/shop/")
+        self.assertEqual(self.funnel(), [1, 0, 0, 0, 0, 0])
+        self.hit("/shop/unit/", u="KD-001"); self.hit("/shop/unit/", u="KD-002")
+        self.assertEqual(self.funnel(), [1, 1, 0, 0, 0, 0])
+        self.hit("/checkout/", u="KD-001"); self.hit("/checkout/", "form", u="KD-001")
+        self.assertEqual(self.funnel(), [1, 1, 1, 1, 0, 0])
+        o = self.order(visit=self.V)
+        self.assertEqual(self.funnel(), [1, 1, 1, 1, 1, 0])
+        self.hit()                                                      # going back to the homepage does not undo it
+        self.node.pay(o["address"], self.row(o)["amount_sats"], 2)
+        self.shop.tick()
+        self.assertEqual(self.funnel(), [1, 1, 1, 1, 1, 1])
+        r = self.shop.visits.report("7")
+        self.assertEqual((r["visits"], r["views"], r["orders"], r["paid"]), (1, 7, 1, 1))
+        units = {u["code"]: (u["views"], u["checkout"], u["orders"], u["paid"]) for u in r["units"]}
+        self.assertEqual((units["KD-001"], units["KD-002"], units["KD-003"]), ((1, 1, 1, 1), (1, 0, 0, 0), (0, 0, 0, 0)))
+
+    def test_an_order_is_only_tied_to_a_visit_while_it_is_open(self):
+        self.hit()
+        for finish in ("paid", "expired", "cancelled"):
+            o = self.order(visit=self.V, unit={"paid": "KD-001", "expired": "KD-002", "cancelled": "KD-003"}[finish])
+            self.assertEqual(self.row(o)["visit"], self.V)
+            self.assertNotIn("visit", o)
+            if finish == "paid":
+                self.node.pay(o["address"], self.row(o)["amount_sats"], 2)
+            elif finish == "expired":
+                self.shop.db.execute("UPDATE orders SET expires = 1 WHERE token = ?", (o["token"],))
+            else:
+                self.shop.cancel(self.row(o)["id"])
+            self.shop.tick()
+            self.assertEqual((self.row(o)["state"], self.row(o)["visit"]), (finish, ""))
+
+    def test_an_order_works_without_or_with_an_unknown_visit(self):
+        for i, visit in enumerate((None, "", "f" * 32, "x", 7)):
+            unit = ["KD-001", "KD-002", "KD-003", "HS-001", "HS-001"][i]
+            if i == 4:
+                self.shop.cancel(1 + 3)
+            self.assertEqual(self.row(self.order(unit=unit, visit=visit))["visit"], "")
+        self.assertEqual(self.funnel(), [0] * 6)
+        self.assertEqual(self.shop.visits.report("7")["orders"], 5)     # still in the order numbers
+
+    def test_unpaid_orders_are_listed_for_follow_up(self):
+        a = self.order(); b = self.order(unit="KD-002", email="other@example.com")
+        self.shop.create_order({**BUYER, "unit": "KD-003"}, test=True)
+        self.shop.db.execute("UPDATE orders SET expires = 1")
+        self.shop.tick()
+        self.assertEqual([(u["unit_code"], u["unit_status"], u["bought"]) for u in self.shop.visits.report("7")["unpaid"]],
+                         [("KD-002", "for_sale", 0), ("KD-001", "for_sale", 0)])
+        again = self.order()
+        self.node.pay(again["address"], self.row(again)["amount_sats"], 2)
+        self.shop.tick()
+        self.assertEqual([(u["unit_code"], u["unit_status"], u["bought"]) for u in self.shop.visits.report("7")["unpaid"]],
+                         [("KD-002", "for_sale", 0), ("KD-001", "sold", 1)])
+
+    def test_junk_bots_and_order_pages_are_not_counted(self):
+        for bad in ({"v": "short"}, {"v": None}, {"k": "purchase"}, {"p": "/order/"}, {"p": "/order/?id=secret"}, {"p": "//evil/"},
+                    {"p": "/<script>/"}, {"p": "/a/b/c/d/"}, {"p": 5}):
+            self.assertFalse(self.shop.visits.record({"v": self.V, "k": "view", "p": "/", **bad}, BROWSER), bad)
+        for agent in ("", "Googlebot/2.1", "Mozilla/5.0 HeadlessChrome/120", "Discordbot/2.0"):
+            self.assertFalse(self.hit(agent=agent), agent)
+        self.assertFalse(self.shop.visits.record(["x"], BROWSER))
+        self.assertEqual(self.shop.db.execute("SELECT COUNT(*) AS n FROM visits").fetchone()["n"], 0)
+        self.hit("/shop/unit/", u="ZZ-999")                             # a unit that does not exist is no step forward
+        self.assertEqual(self.funnel(), [1, 0, 0, 0, 0, 0])
+
+    def test_nothing_about_the_visitor_is_stored(self):
+        self.hit("/shop/", "view", r="WWW.Discord.com", name="Pat", ip="203.0.114.9")
+        self.hit("/shop/", "click", l="  Buy \n this\x00 unit ", d="KD-001", email="pat@example.com")
+        with sqlite3.connect(os.path.join(self.tmp.name, "shop.db")) as db:
+            dump = "\n".join(db.iterdump())
+        for private in ("203.0.114.9", "Pat", "pat@example.com", "Mozilla", "Safari"):
+            self.assertNotIn(private, dump)
+        self.assertIn("Buy this unit", dump)
+        v = self.shop.db.execute("SELECT * FROM visits").fetchone()
+        self.assertEqual((v["source"], v["hour"] % 3600), ("discord.com", 0))
+
+    def test_one_visit_and_one_day_cannot_fill_the_disk(self):
+        from hrpay import visits
+        for i in range(visits.ROWS_PER_VISIT + 20):
+            self.hit(kind="click", l=f"link {i}")
+        self.assertEqual(self.shop.db.execute("SELECT COUNT(*) AS n FROM hits").fetchone()["n"], visits.ROWS_PER_VISIT)
+        self.shop.visits._events = visits.EVENTS_PER_DAY
+        self.assertFalse(self.hit(v="c" * 32))
+
+    def test_old_counts_are_deleted(self):
+        from hrpay import visits
+        self.hit(); self.hit(v="c" * 32)
+        old = core.now() - (visits.KEEP_DAYS + 1) * 86400
+        self.shop.db.execute("UPDATE visits SET hour = ? WHERE id = ?", (old, self.V))
+        self.shop.db.execute("UPDATE hits SET hour = ? WHERE visit = ?", (old, self.V))
+        self.shop.purge_personal()
+        self.assertEqual([r["id"] for r in self.shop.db.execute("SELECT id FROM visits")], ["c" * 32])
+        self.assertEqual(self.shop.db.execute("SELECT COUNT(*) AS n FROM hits").fetchone()["n"], 1)
+
+    def test_chart_columns_follow_the_owners_clock(self):
+        import calendar
+        b = self.shop.visits.buckets
+        at = calendar.timegm((2026, 12, 29, 2, 30, 0))                   # 9:30 PM on Dec 28 in Indiana
+        for period, n in (("today", 24), ("7", 7), ("30", 30), ("90", 13), ("365", 12)):
+            cols = b(period, -5 * 3600, at)
+            self.assertEqual(len(cols), n)
+            self.assertTrue(all(x[1] == y[0] for x, y in zip(cols, cols[1:])), period)   # no gaps and no overlaps
+            self.assertTrue(cols[0][0] <= at < cols[-1][1], period)
+        self.assertEqual(b("7", -5 * 3600, at)[-1][3], "Mon, Dec 28")
+        self.assertEqual(b("7", 0, at)[-1][3], "Tue, Dec 29")
+        self.assertEqual([b("today", -5 * 3600, at)[h][2] for h in (0, 9, 12, 21)], ["12 AM", "9 AM", "12 PM", "9 PM"])
+        self.assertEqual([c[2] for c in b("365", -5 * 3600, at)][::11], ["Jan", "Dec"])
+
+    def test_an_older_database_gains_the_new_parts(self):
+        self.shop.db.execute("ALTER TABLE orders DROP COLUMN visit")
+        self.shop.db.execute("DROP TABLE visits"); self.shop.db.execute("DROP TABLE hits")
+        self.shop.db.close()
+        self.shop = Shop(self.tmp.name, self.node, price_fetch=lambda url: dict(self.rate), mailer=lambda *a, **k: None)
+        self.shop.tick()
+        self.hit()
+        self.assertEqual(self.row(self.order(visit=self.V))["visit"], self.V)
+
+    def test_the_biggest_drop_needs_enough_visits(self):
+        from hrpay.visits import biggest_drop
+        f = lambda *n: [{"step": i + 1, "name": str(i), "n": v} for i, v in enumerate(n)]
+        self.assertIsNone(biggest_drop(f(9, 1, 0, 0, 0, 0)))
+        w = biggest_drop(f(100, 60, 12, 9, 1, 1))
+        self.assertEqual((w["from"]["n"], w["lost"]), (60, 48))
+
+
 class Http(Base):
     def setUp(self):
         super().setUp()
@@ -702,11 +838,33 @@ class Http(Base):
         self.assertEqual(self.req(self.base + "/v1/orders", BUYER, {"Origin": ORIGIN, "Content-Type": "text/plain"})[0], 415)
 
     def test_order_creation_is_rate_limited_per_visitor(self):
-        hdr = {"Origin": ORIGIN, "Content-Type": "application/json"}
+        hdr = {"Origin": ORIGIN, "Content-Type": "application/json", "X-Forwarded-For": "203.0.114.9"}
         codes = [self.req(self.base + "/v1/orders", {**BUYER, "unit": "KD-999"}, hdr)[0] for _ in range(7)]
         self.assertNotIn(201, codes)
         self.assertNotIn(429, codes[:5])
         self.assertEqual(codes[5:], [429, 429])
+        self.assertEqual(self.req(self.base + "/v1/orders", {**BUYER, "unit": "KD-999"}, {**hdr, "X-Forwarded-For": "203.0.114.10"})[0], 409)
+
+    def test_buyers_behind_the_tunnel_do_not_use_up_each_others_tries(self):
+        # When the tunnel hides addresses every buyer arrives from the same private one.
+        hdr = {"Origin": ORIGIN, "Content-Type": "application/json", "X-Forwarded-For": "10.59.0.1"}
+        codes = [self.req(self.base + "/v1/orders", {**BUYER, "unit": "KD-999"}, hdr)[0] for _ in range(32)]
+        self.assertEqual((codes[:30].count(409), codes[30:]), (30, [429, 429]))
+
+    def test_visits_are_counted_only_from_the_storefront(self):
+        hdr = {"Origin": ORIGIN, "Content-Type": "text/plain;charset=UTF-8", "User-Agent": BROWSER}
+        v = {"v": "a" * 32, "k": "view", "p": "/shop/"}
+        code, headers, body = self.req(self.base + "/v1/visit", v, hdr)
+        self.assertEqual((code, body, headers["Access-Control-Allow-Origin"]), (204, b"", ORIGIN))
+        self.assertEqual(self.req(self.base + "/v1/visit", v, {**hdr, "Origin": "https://evil.example"})[0], 403)
+        self.assertEqual(self.req(self.base + "/v1/visit", v, {"User-Agent": BROWSER})[0], 403)
+        self.assertEqual(self.req(self.base + "/v1/visit", {**v, "l": "x" * 2000}, hdr)[0], 413)
+        self.assertEqual(self.req(self.base + "/v1/visit", raw=b"nonsense", headers=hdr)[0], 400)
+        self.assertEqual(self.req(self.base + "/v1/visit", raw=b"[1]", headers=hdr)[0], 204)
+        self.assertEqual(self.req(self.base + "/v1/visit")[0], 404)                               # nothing to read back
+        self.assertEqual(self.req(self.base + "/analytics")[0], 404)
+        r = self.shop.visits.report("7")
+        self.assertEqual((r["visits"], r["views"]), (1, 1))
 
     def test_oversized_body_is_refused(self):
         hdr = {"Origin": ORIGIN, "Content-Type": "application/json"}
@@ -720,7 +878,7 @@ class Http(Base):
         self.assertIn(b"No password yet", body)   # redirected to the sign-in page
         self.assertNotIn(b"Orders</h1>", body)
         core.save_password(self.tmp.name, "a-long-test-password")
-        for path in ("/settings", "/units", "/unit/1"):
+        for path in ("/settings", "/units", "/unit/1", "/analytics"):
             code, _, body = self.req(self.admin + path)
             self.assertIn(b"Sign in", body)
             self.assertNotIn(b"Shop wallet key", body)
@@ -763,6 +921,16 @@ class Http(Base):
         self.assertIn(f"/photo/{name}", get(f"/unit/{uid}"))
         self.assertNotIn(b"GPS", opener.open(self.admin + f"/photo/{name}", timeout=10).read())
         self.assertIn("HS-002", get("/units"))
+        self.assertIn("No visits counted yet", get("/analytics"))
+        self.shop.visits.record({"v": "b" * 32, "k": "view", "p": "/shop/unit/", "u": "HS-002", "r": "discord.com"}, BROWSER)
+        self.shop.visits.record({"v": "b" * 32, "k": "click", "p": "/shop/unit/", "u": "HS-002", "l": "<script>alert(1)</script>", "d": "x"}, BROWSER)
+        for period in ("today", "7", "30", "90", "365", "junk"):
+            page = get("/analytics?period=" + period)
+            self.assertIn("HS-002", page)
+            self.assertIn("discord.com", page)
+            self.assertIn("&lt;script&gt;", page)
+            self.assertNotIn("<script>alert", page)
+        self.assertIn("hrtz", get("/static/analytics.js"))
         self.assertIn("fetch(", get("/static/admin.js"))
         post(f"/unit/{uid}/photo-delete", csrf=csrf, name=name)
         self.assertEqual(self.unit("HS-002")["photos"], "[]")

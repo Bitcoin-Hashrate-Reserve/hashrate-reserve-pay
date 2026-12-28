@@ -1,6 +1,6 @@
 """The two web faces of the payment service.
 
-Public (for buyers, through the tunnel): three functions and a health check, nothing else.
+Public (for buyers, through the tunnel): orders, units for sale, visit counting and a health check, nothing else.
 Admin (home network and Tor only): the owner's screen, behind a password.
 """
 from __future__ import annotations
@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .core import (DEFAULTS, EMAIL_RE, MAX_PHOTO_BYTES, MAX_PHOTOS, MODELS, Shop, ShopError, check_password, fmt_xbt, item_text,
                    load_password_hash, now)
+from .visits import PERIODS, biggest_drop, page_name
 
 MAX_BODY = 8 * 1024
 
@@ -108,6 +109,18 @@ class PublicHandler(Quiet):
     read_limit = Limiter(600, 60)
     photo_limit = Limiter(3000, 60)
     create_limit = Limiter(5, 600)
+    shared_create_limit = Limiter(30, 600)
+    visit_limit = Limiter(1500, 60)
+
+    def may_order(self) -> bool:
+        """Five tries in ten minutes for each buyer. When the tunnel hides buyers' addresses they all arrive with one
+        private address, so they share a larger allowance and one buyer cannot use up everyone's."""
+        ip = self.client_ip()
+        try:
+            hidden = not ipaddress.ip_address(ip).is_global
+        except ValueError:
+            hidden = True
+        return self.shared_create_limit.allow("everyone") if hidden else self.create_limit.allow(ip)
 
     def cors(self) -> dict:
         return {"Access-Control-Allow-Origin": self.shop.get("allowed_origin"), "Vary": "Origin"}
@@ -160,6 +173,8 @@ class PublicHandler(Quiet):
     def do_POST(self):
         try:
             path = urllib.parse.urlsplit(self.path).path
+            if path == "/v1/visit":
+                return self.count_visit()
             if path != "/v1/orders":
                 raise ShopError("not_found", "Not found.", 404)
             # A real checkout page always sends its Origin with a JSON post, so here it is required.
@@ -167,7 +182,7 @@ class PublicHandler(Quiet):
                 raise ShopError("forbidden", "Not allowed.", 403)
             if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
                 raise ShopError("bad_request", "The order could not be read.", 415)
-            if not self.create_limit.allow(self.client_ip()):
+            if not self.may_order():
                 raise ShopError("slow_down", "Too many orders from this connection. Try again later.", 429)
             try:
                 data = json.loads(self.read_body() or b"{}")
@@ -178,6 +193,20 @@ class PublicHandler(Quiet):
             self.fail(e)
         except Exception:
             self.fail(ShopError("error", "Something went wrong.", 500))
+
+    def count_visit(self):
+        """One page view or click from the storefront. The answer is always empty and never says what was counted."""
+        body = self.read_body(1024)
+        if self.headers.get("Origin") != self.shop.get("allowed_origin"):
+            raise ShopError("forbidden", "Not allowed.", 403)
+        if not self.visit_limit.allow("everyone"):
+            raise ShopError("slow_down", "Too many requests.", 429)
+        try:
+            data = json.loads(body or b"{}")
+        except ValueError:
+            raise ShopError("bad_request", "That could not be read.") from None
+        self.shop.visits.record(data, self.headers.get("User-Agent", ""))
+        self.send_body(204, b"", "text/plain", self.cors())
 
 
 # ----------------------------------------------------------------------------------------------- admin
@@ -205,6 +234,72 @@ form.inline{display:inline}
 .photos{display:grid;grid-template-columns:repeat(auto-fill,minmax(11rem,1fr));gap:1rem;margin:.75rem 0}
 .ph img{display:block;width:100%;aspect-ratio:4/3;object-fit:cover;border:1px solid #d9d6d1;border-radius:6px;margin-bottom:.4rem}
 .ph button{font-size:.85rem;padding:.25rem .55rem}button:disabled{opacity:.55;cursor:default}
+"""
+
+CHART_CSS = """
+main{--series:#257de0;--ink:#1c1b1a;--ink-2:#55524e;--grid:#e4e1dc;--track:#e7f0fb}
+.wide{overflow-x:auto}.wide td a,.nw{white-space:nowrap}.num{text-align:right;font-variant-numeric:tabular-nums}
+.periods{display:flex;flex-wrap:wrap;gap:.4rem;margin:.75rem 0 1rem}
+.periods a{padding:.3rem .8rem;border:1px solid #b3afa9;border-radius:999px;background:#fff;color:var(--ink);text-decoration:none;font-weight:600}
+.periods a[aria-current]{background:#1c1b1a;border-color:#1c1b1a;color:#fff}
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:.75rem;margin:.75rem 0}
+.tile{background:#fff;border:1px solid #d9d6d1;border-radius:8px;padding:.75rem 1rem}
+.tile p{margin:0;color:var(--ink-2);font-size:.95rem}.tile b{display:block;font-size:1.9rem;line-height:1.2;font-weight:650}
+.chart{position:relative;padding:.75rem 0 0 2.4rem}
+.plot{position:relative;height:180px;border-bottom:1px solid #b3afa9}
+.grid{position:absolute;left:0;right:0;border-top:1px solid var(--grid)}
+.grid span{position:absolute;right:100%;top:-.7em;margin-right:.5rem;font-size:.8rem;color:var(--ink-2);font-variant-numeric:tabular-nums}
+.cols{position:absolute;inset:0;display:flex}
+.col{flex:1;display:flex;align-items:flex-end;justify-content:center;padding:0 1px;min-width:0;outline:0}
+.col i{display:block;width:100%;max-width:24px;background:var(--series);border-radius:4px 4px 0 0;min-height:2px}
+.col.none i{display:none}.col:hover,.col:focus-visible{background:rgba(28,27,26,.06)}.col:hover i,.col:focus-visible i{filter:brightness(1.12)}
+.xs{display:flex;height:1.5rem}.xs span{flex:1;min-width:0;position:relative}
+.xs b{position:absolute;left:50%;transform:translateX(-50%);top:.25rem;white-space:nowrap;font-weight:400;font-size:.8rem;color:var(--ink-2)}
+#tip{position:absolute;z-index:2;pointer-events:none;background:#1c1b1a;color:#fff;border-radius:6px;padding:.4rem .6rem;font-size:.85rem;line-height:1.35;white-space:nowrap}
+#tip b{display:block;font-size:1rem}
+.funnel{list-style:none;margin:.5rem 0 0;padding:0}
+.funnel li{display:grid;grid-template-columns:18rem 1fr;gap:0 1rem;align-items:center;padding:.15rem 0}
+.funnel .bar{display:flex;align-items:center;gap:.6rem}
+.funnel .bar i{display:block;height:22px;background:var(--series);border-radius:0 4px 4px 0;min-width:2px;flex:none}
+.funnel .bar b{font-variant-numeric:tabular-nums}
+.funnel .lost{grid-column:2;color:var(--ink-2);font-size:.9rem;padding:.1rem 0 .35rem}
+details summary{cursor:pointer;color:var(--ink-2);margin-top:.6rem}
+@media (max-width:640px){.wide table{font-size:.88rem}.wide th,.wide td{padding:.4rem .35rem}.wide th{font-size:.8rem}.tiles{grid-template-columns:repeat(2,1fr)}.funnel li{grid-template-columns:1fr}.funnel .lost{grid-column:1}.funnel .bar{margin-top:.15rem}}
+"""
+
+ANALYTICS_JS = """// Tells the page which time zone this browser is in, and shows the numbers behind each column of the chart.
+(function () {
+  var want = String(-new Date().getTimezoneOffset());
+  var have = (document.cookie.match(/(?:^|; )hrtz=(-?\\d+)/) || [])[1];
+  if (have !== want) {
+    document.cookie = 'hrtz=' + want + '; Path=/; Max-Age=31536000; SameSite=Strict';
+    if (document.cookie.indexOf('hrtz=' + want) >= 0) return location.reload();
+  }
+  var chart = document.querySelector('.chart');
+  if (!chart) return;
+  var tip = document.getElementById('tip');
+  function show(col) {
+    if (!col) { tip.hidden = true; return; }
+    tip.textContent = '';
+    var b = document.createElement('b');
+    b.textContent = col.dataset.visits + (col.dataset.visits === '1' ? ' visit' : ' visits');
+    tip.appendChild(b);
+    tip.appendChild(document.createTextNode(col.dataset.views + (col.dataset.views === '1' ? ' page view' : ' page views')));
+    tip.appendChild(document.createElement('br'));
+    tip.appendChild(document.createTextNode(col.dataset.name));
+    tip.hidden = false;
+    var box = chart.getBoundingClientRect(), c = col.getBoundingClientRect();
+    var left = c.left - box.left + c.width / 2 - tip.offsetWidth / 2;
+    tip.style.left = Math.max(0, Math.min(left, box.width - tip.offsetWidth)) + 'px';
+    tip.style.top = '0px';
+  }
+  var near = function (e) { return e.target.closest && e.target.closest('.col'); };
+  chart.addEventListener('pointermove', function (e) { show(near(e)); });
+  chart.addEventListener('pointerdown', function (e) { show(near(e)); });
+  chart.addEventListener('pointerleave', function (e) { if (e.pointerType === 'mouse') show(null); });
+  chart.addEventListener('focusin', function (e) { show(near(e)); });
+  chart.addEventListener('focusout', function () { show(null); });
+})();
 """
 
 ADMIN_JS = """// Shrinks each chosen photo in the browser, then uploads it. Redrawing the photo also drops its hidden camera data.
@@ -285,11 +380,11 @@ class AdminHandler(Quiet):
                     return s
         return None
 
-    def page(self, title: str, body: str, status: int = 200, nav: bool = True):
-        head = ("<header><b>Hashrate Reserve admin</b><a href='/'>Orders</a><a href='/units'>Units</a><a href='/settings'>Settings</a>"
+    def page(self, title: str, body: str, status: int = 200, nav: bool = True, css: str = ""):
+        head = ("<header><b>Hashrate Reserve admin</b><a href='/'>Orders</a><a href='/units'>Units</a><a href='/analytics'>Analytics</a><a href='/settings'>Settings</a>"
                 "<a href='/test'>Test order</a><a href='/logout'>Sign out</a></header>") if nav else ""
         doc = (f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'>"
-               f"<meta name='robots' content='noindex'><title>{e(title)}</title><style>{CSS}</style></head><body>{head}<main>{body}</main></body></html>")
+               f"<meta name='robots' content='noindex'><title>{e(title)}</title><style>{CSS}{css}</style></head><body>{head}<main>{body}</main></body></html>")
         self.send_body(status, doc.encode(), "text/html; charset=utf-8",
                        {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self' blob:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'",
                         "X-Frame-Options": "DENY"})
@@ -348,6 +443,10 @@ class AdminHandler(Quiet):
                 return self.unit_page(s, path[len("/unit/"):], q.get("msg", [""])[0])
             if path.startswith("/photo/"):
                 return self.send_photo(path[len("/photo/"):], "private, max-age=3600")
+            if path == "/analytics":
+                return self.analytics_page(q.get("period", ["7"])[0])
+            if path == "/static/analytics.js":
+                return self.send_body(200, ANALYTICS_JS.encode(), "text/javascript; charset=utf-8")
             if path == "/static/admin.js":
                 return self.send_body(200, ADMIN_JS.encode(), "text/javascript; charset=utf-8")
             if path.startswith("/order/"):
@@ -597,6 +696,111 @@ class AdminHandler(Quiet):
                   "<label for='em'>Email for the order emails</label><input id='em' type='email' name='email' required>"
                   "<p><button>Create test order</button></p></form>")
 
+    # ---- analytics
+
+    def clock_offset(self) -> int:
+        """The owner's time zone in seconds ahead of UTC, as their browser reported it."""
+        for part in self.headers.get("Cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "hrtz" and v.lstrip("-").isdigit() and abs(int(v)) <= 14 * 60:
+                return int(v) * 60
+        return 0
+
+    def analytics_page(self, period: str):
+        offset = self.clock_offset()
+        r = self.shop.visits.report(period, offset)
+        local = lambda t: (time.strftime("%b %d, %I:%M %p", time.gmtime(t + offset)).replace(" 0", " ") + ("" if offset else " UTC")) if t else ""
+        plural = lambda n, one, many=None: f"{n:,} {one if n == 1 else many or one + 's'}"
+        share = lambda n, of: f"{round(100 * n / of)}%" if of else "0%"
+        out = ["<h1>Analytics</h1><nav class='periods' aria-label='Period'>"]
+        out += [f"<a href='/analytics?period={k}'{' aria-current=' + chr(39) + 'true' + chr(39) if k == r['period'] else ''}>{v}</a>" for k, v in PERIODS.items()]
+        out.append("</nav>")
+        if not r["since"]:
+            out.append("<p class='card'>No visits counted yet. Counting starts once the website update that sends them is live.</p>")
+
+        out.append("<div class='tiles'>" + "".join(f"<div class='tile'><p>{k}</p><b>{v:,}</b></div>" for k, v in (
+            ("Visits", r["visits"]), ("Page views", r["views"]), ("Orders placed", r["orders"]), ("Orders paid", r["paid"]))) + "</div>")
+
+        # Traffic over time: one column per hour, day, week or month.
+        chart = r["chart"]
+        top = max([c["visits"] for c in chart] + [4])
+        unit = 10 ** (len(str(top)) - 1)
+        step = next(s for s in (unit // 2, unit, 2 * unit, 5 * unit) if s >= 1 and top / s <= 5)
+        peak = -(-top // step) * step
+        every = max(1, -(-len(chart) // 6))
+        per = {"today": "by the hour", "7": "by day", "30": "by day", "90": "by week", "365": "by month"}[r["period"]]
+        out.append(f"<h2>Traffic</h2><div class='card'><p style='margin:0'>Visits {per}</p><div class='chart'><div class='plot'>")
+        out += [f"<div class='grid' style='bottom:{100 * v / peak:.2f}%'><span>{v:,}</span></div>" for v in range(step, peak + 1, step)]
+        out.append("<div class='cols'>")
+        for c in chart:
+            out.append(f"<div class='col{'' if c['visits'] else ' none'}'{'' if c['future'] else ' tabindex=' + chr(39) + '0' + chr(39)} data-visits='{c['visits']:,}' data-views='{c['views']:,}' "
+                       f"data-name='{e(c['name'])}' aria-label='{e(c['name'])}: {plural(c['visits'], 'visit')}'><i style='height:{100 * c['visits'] / peak:.2f}%'></i></div>")
+        out.append("</div></div><div class='xs' aria-hidden='true'>")
+        out += [f"<span>{'<b>' + e(c['short']) + '</b>' if i % every == 0 else ''}</span>" for i, c in enumerate(chart)]
+        out.append("</div><div id='tip' hidden></div></div><details><summary>Show as a table</summary><table><tr><th>When</th><th class='num'>Visits</th><th class='num'>Page views</th></tr>")
+        out += [f"<tr><td>{e(c['name'])}</td><td class='num'>{c['visits']:,}</td><td class='num'>{c['views']:,}</td></tr>" for c in chart if not c["future"]]
+        out.append("</table></details>")
+        if r["visits"]:
+            out.append(f"<p class='fine'>{share(r['phones'], r['visits'])} of visits were on a phone or tablet, {share(r['visits'] - r['phones'], r['visits'])} on a computer.</p>")
+        out.append("</div>")
+
+        # The purchase funnel.
+        f = r["funnel"]
+        out.append("<h2>From visit to sale</h2><div class='card'>")
+        worst = biggest_drop(f)
+        if worst:
+            out.append(f"<p style='margin-top:0'><b>Biggest drop: after \u201c{e(worst['from']['name'])}\u201d.</b> {worst['lost']:,} of {plural(worst['from']['n'], 'visit')} "
+                       f"({share(worst['lost'], worst['from']['n'])}) went no further.</p>")
+        out.append("<ol class='funnel'>")
+        for i, s_ in enumerate(f):
+            width = 82 * s_["n"] / f[0]["n"] if f[0]["n"] else 0
+            out.append(f"<li><span>{e(s_['name'])}</span><span class='bar'><i style='width:{width:.2f}%'></i><b>{s_['n']:,}</b></span>")
+            if i + 1 < len(f) and s_["n"]:
+                gone = s_["n"] - f[i + 1]["n"]
+                out.append(f"<span class='lost'>{share(f[i + 1]['n'], s_['n'])} went on, {gone:,} left here</span>")
+            out.append("</li>")
+        out.append("</ol><p class='fine'>Each visit is counted once, at the furthest step it reached. The shop has no cart: a buyer picks one unit and goes straight to checkout, "
+                   "so opening checkout is the same as adding to a cart. Orders from people who turned counting off are in the order numbers at the top but not here.</p></div>")
+
+        # Orders that got payment details and were never paid.
+        out.append("<h2>Orders left unpaid</h2><div class='wide'><table><tr><th>Order</th><th>Unit</th><th>Amount</th><th>Price hold ended</th><th>That unit now</th><th>Same buyer</th></tr>")
+        now_ = {"for_sale": "Still for sale", "sold": "Sold", "draft": "Draft"}
+        for o in r["unpaid"]:
+            out.append(f"<tr><td><a href='/order/{o['id']}'>#{o['id']}</a></td><td class='nw'>{e(o['unit_code'])}</td><td class='nw'>{fmt_xbt(o['amount_sats'])} XBT</td><td class='nw'>{local(o['closed_at'])}</td>"
+                       f"<td>{now_.get(o['unit_status'], 'Deleted')}</td><td>{'Has a paid order' if o['bought'] else 'Details deleted' if o['purged'] else 'Has not bought'}</td></tr>")
+        if not r["unpaid"]:
+            out.append("<tr><td colspan='6'>None in this period.</td></tr>")
+        out.append("</table></div><p class='fine'>These buyers gave their email and got payment details, then did not pay before the price hold ended. Their personal details are deleted 7 days after that.</p>")
+
+        out.append("<h2>Interest in each unit</h2><div class='wide'><table><tr><th>Unit</th><th>Status</th><th class='num'>Visits to its page</th><th class='num'>Opened checkout</th>"
+                   "<th class='num'>Orders</th><th class='num'>Paid</th></tr>")
+        label = {"draft": "Draft", "for_sale": "For sale", "sold": "Sold"}
+        out += [f"<tr><td><a href='/unit/{u['id']}'>{e(u['code'])}</a></td><td>{label[u['status']]}</td><td class='num'>{u['views']:,}</td><td class='num'>{u['checkout']:,}</td>"
+                f"<td class='num'>{u['orders']:,}</td><td class='num'>{u['paid']:,}</td></tr>" for u in r["units"]]
+        out.append("</table></div>" if r["units"] else "<tr><td colspan='6'>No units for sale.</td></tr></table></div>")
+
+        out.append("<h2>Pages</h2><div class='wide'><table><tr><th>Page</th><th class='num'>Visits</th><th class='num'>Views</th><th class='num'>Clicks on it</th></tr>")
+        out += [f"<tr><td>{e(page_name(p['page']))} <span class='fine'>{e(p['page']) if page_name(p['page']) != p['page'] else ''}</span></td><td class='num'>{p['visits']:,}</td>"
+                f"<td class='num'>{p['views']:,}</td><td class='num'>{p['clicks']:,}</td></tr>" for p in r["pages"]]
+        out.append("</table></div>" if r["pages"] else "<tr><td colspan='4'>Nothing yet.</td></tr></table></div>")
+
+        out.append("<h2>Most clicked</h2><div class='wide'><table><tr><th>On page</th><th>What was clicked</th><th>Goes to</th><th class='num'>Clicks</th></tr>")
+        out += [f"<tr><td>{e(page_name(c['page']))}</td><td>{e(c['label'])}</td><td>{e(page_name(c['dest']))}</td><td class='num'>{c['n']:,}</td></tr>" for c in r["clicks"]]
+        out.append("</table></div>" if r["clicks"] else "<tr><td colspan='4'>Nothing yet.</td></tr></table></div>")
+
+        out.append("<h2>Where visits come from</h2><div class='wide'><table><tr><th>Source</th><th class='num'>Visits</th><th class='num'>Opened a unit</th><th class='num'>Opened checkout</th><th class='num'>Paid</th></tr>")
+        out += [f"<tr><td>{e(c['source']) or 'Direct, or an app that does not say'}</td><td class='num'>{c['visits']:,}</td><td class='num'>{c['unit']:,}</td>"
+                f"<td class='num'>{c['checkout']:,}</td><td class='num'>{c['paid']:,}</td></tr>" for c in r["sources"]]
+        out.append("</table></div>" if r["sources"] else "<tr><td colspan='5'>Nothing yet.</td></tr></table></div>")
+        site = e(self.shop.get("site_url"))
+        out.append(f"<p class='fine'>Apps such as Discord do not say where a visitor came from. To see them here by name, share a tagged link, for example <code>{site}/?utm_source=discord</code></p>")
+
+        out.append("<h2>About these numbers</h2><div class='card'><p style='margin-top:0'>A visit is one browser tab until it is closed or left alone for 30 minutes, so one person can make several visits. "
+                   "Counts hold no network address, no cookie and nothing a buyer types, and they are deleted after 13 months.</p>"
+                   f"<p style='margin-bottom:0'><b>Leave your own visits out:</b> open <a href='{site}/privacy/#counting' target='_blank' rel='noopener'>the Privacy page</a> in each browser you use and click "
+                   "Do not count my visits.</p></div><script src='/static/analytics.js' defer></script>")
+        self.page("Analytics", "".join(out), css=CHART_CSS)
+
     # ---- units
 
     def units_page(self, s, msg):
@@ -792,7 +996,7 @@ class AdminHandler(Quiet):
 
 def make_servers(shop: Shop, host: str, public_port: int, admin_port: int, data_dir: str):
     pub = type("Public", (PublicHandler,), {"shop": shop, "read_limit": Limiter(600, 60), "photo_limit": Limiter(3000, 60),
-                                            "create_limit": Limiter(5, 600)})
+                                            "create_limit": Limiter(5, 600), "shared_create_limit": Limiter(30, 600), "visit_limit": Limiter(1500, 60)})
     adm = type("Admin", (AdminHandler,), {"shop": shop, "data_dir": data_dir, "sessions": {}, "login_limit": Limiter(8, 600)})
     return ThreadingHTTPServer((host, public_port), pub), ThreadingHTTPServer((host, admin_port), adm)
 

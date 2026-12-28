@@ -23,6 +23,8 @@ import urllib.error
 import urllib.request
 from email.message import EmailMessage
 
+from . import visits
+
 MODELS = {"kd-box": "Goldshell KD-Box", "hs-box": "Goldshell HS-Box"}
 WALLET = "hashrate-reserve"
 IMPORT_RANGE = 999
@@ -304,7 +306,9 @@ class Shop:
         self.lock = threading.RLock()
         self.db = Db(os.path.join(data_dir, "shop.db"), self.lock)
         self.db.executescript(SCHEMA)
+        self.db.executescript(visits.SCHEMA)
         self._migrate()
+        self.visits = visits.Visits(self)
         self.photo_dir = os.path.join(data_dir, "photos")
         os.makedirs(self.photo_dir, exist_ok=True)
         self.price = PriceFeed(self, price_fetch)
@@ -332,6 +336,8 @@ class Shop:
         if "unit_id" not in have:
             self.db.execute("ALTER TABLE orders ADD COLUMN unit_id INTEGER")
             self.db.execute("ALTER TABLE orders ADD COLUMN unit_code TEXT NOT NULL DEFAULT ''")
+        if "visit" not in have:  # set only while the order is open, so a finished visit can be counted as paid
+            self.db.execute("ALTER TABLE orders ADD COLUMN visit TEXT NOT NULL DEFAULT ''")
 
     # ---- units: each machine for sale is its own listing
 
@@ -647,6 +653,10 @@ class Shop:
                 raise ShopError("node_unavailable", "Ordering is paused right now.", 503) from None
             self.db.execute("UPDATE orders SET address = ? WHERE id = ?", (addr, oid))
             self._created.append(t)
+            visit = "" if test else self.visits.known(data.get("visit"))
+            if visit:
+                self.db.execute("UPDATE orders SET visit = ? WHERE id = ?", (visit, oid))
+                self.visits.reach(visit, visits.ORDERED)
             order = self.order_by_id(oid)
         self.send_order_email(order, "created")
         self.notify_owner(order, "new")
@@ -672,6 +682,11 @@ class Shop:
 
     def _set_state(self, o, state: str, reason: str = "", **extra) -> None:
         cols = {"state": state, "reason": reason, **extra}
+        if o["visit"] and state in ("paid", "expired", "cancelled", "refunded"):
+            # The order is over for counting purposes: mark the visit if it was paid, then cut the tie between the two.
+            if state == "paid":
+                self.visits.reach(o["visit"], visits.PAID)
+            cols["visit"] = ""
         sets = ", ".join(f"{k} = ?" for k in cols)
         self.db.execute(f"UPDATE orders SET {sets} WHERE id = ?", (*cols.values(), o["id"]))
 
@@ -804,6 +819,7 @@ class Shop:
         # Finished and abandoned emails are forgotten on the same schedule.
         self.db.execute("DELETE FROM outbox WHERE created < ? AND (sent_at IS NOT NULL OR next_try IS NULL)", (t - keep,))
         self.db.execute("DELETE FROM notices WHERE created < ?", (t - keep,))
+        self.visits.forget_old()
         return cur.rowcount
 
     def summary(self) -> dict:
