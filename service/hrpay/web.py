@@ -754,7 +754,7 @@ class AdminHandler(Quiet):
         out.append("<ol class='funnel'>")
         for i, s_ in enumerate(f):
             width = 82 * s_["n"] / f[0]["n"] if f[0]["n"] else 0
-            out.append(f"<li><span>{e(s_['name'])}</span><span class='bar'><i style='width:{width:.2f}%'></i><b>{s_['n']:,}</b></span>")
+            out.append(f"<li><span>{e(s_['name'])}</span><span class='bar'>{f"<i style='width:{width:.2f}%'></i>" if s_['n'] else ''}<b>{s_['n']:,}</b></span>")
             if i + 1 < len(f) and s_["n"]:
                 gone = s_["n"] - f[i + 1]["n"]
                 out.append(f"<span class='lost'>{share(f[i + 1]['n'], s_['n'])} went on, {gone:,} left here</span>")
