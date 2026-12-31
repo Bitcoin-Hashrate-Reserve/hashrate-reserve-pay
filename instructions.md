@@ -61,3 +61,13 @@ The service counts visits itself. No outside company is involved. It keeps the p
 - **Leave yourself out:** open the storefront's Privacy page in each browser you use and click **Do not count my visits**.
 - **See where a link was shared:** apps such as Discord do not say where a visitor came from. Add a tag to the link you post, for example `https://hashrate-reserve.shop/?utm_source=discord`.
 - Visits are not counted while this service is off.
+
+## Two machines in one order, and the offer
+
+A buyer can put one or two machines in an order. Both are held while the buyer pays, both are marked sold when the payment is confirmed, and both come back as drafts if you cancel or refund a paid order. The order page in Admin shows each machine's share of the amount, which is the figure to use if you refund only one of them.
+
+Under **Settings > Offer on two machines** you can take a percentage off orders of two machines from buyers who came through your tagged link. The first offer is already set: 20% off for the `discord` tag, on January 4th, 2027, midnight to midnight in Indiana.
+
+- The discount is worked out by this service. A buyer's browser cannot set it.
+- Anyone who has the link gets the offer. There is no way to tell who is really a member of your group.
+- To try it before it starts, use **Test order**, pick two units, and tick the offer box. Test orders do not hold or sell anything.

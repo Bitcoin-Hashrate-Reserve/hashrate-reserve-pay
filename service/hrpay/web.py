@@ -5,6 +5,7 @@ Admin (home network and Tor only): the owner's screen, behind a password.
 """
 from __future__ import annotations
 
+import calendar
 import collections
 import html
 import ipaddress
@@ -15,7 +16,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .core import (DEFAULTS, EMAIL_RE, MAX_PHOTO_BYTES, MAX_PHOTOS, MODELS, Shop, ShopError, check_password, fmt_xbt, item_text,
+from .core import (DEFAULTS, EMAIL_RE, MAX_PHOTO_BYTES, MAX_PHOTOS, MODELS, Shop, ShopError, check_password, fmt_xbt,
                    load_password_hash, now)
 from .visits import PERIODS, biggest_drop, page_name
 
@@ -498,6 +499,15 @@ class AdminHandler(Quiet):
                 elif path == "/settings":
                     back = "/settings"
                     msg = self.save_settings(f)
+                elif path == "/offer":
+                    back = "/settings"
+                    off = self.clock_offset()
+                    try:
+                        starts, ends = (calendar.timegm(time.strptime(f.get(k, ""), "%Y-%m-%dT%H:%M")) - off for k in ("starts", "ends"))
+                    except ValueError:
+                        raise ShopError("bad", "Enter a start and an end for the offer.") from None
+                    self.shop.set_offer(bool(f.get("on")), f.get("source", ""), f.get("percent"), starts, ends)
+                    msg = "Offer saved. " + self.offer_words()
                 elif path == "/test-alert":
                     back = "/settings"
                     self.shop.test_alert()
@@ -522,9 +532,9 @@ class AdminHandler(Quiet):
                     back = "/settings"
                     msg = "The outside world sees this service as " + self.outbound_address() + ". It should be your StartTunnel address, not your home address."
                 elif path == "/test":
-                    o = self.shop.create_order({"unit": f.get("unit", ""), "email": f.get("email", "")} | {
+                    o = self.shop.create_order({"units": [u for u in (f.get("unit", ""), f.get("unit2", "")) if u], "email": f.get("email", "")} | {
                         "name": "Test order", "line1": "Test", "city": "Test", "postal": "00000",
-                        "country": (self.shop.get("countries") or ["US"])[0]}, test=True)
+                        "country": (self.shop.get("countries") or ["US"])[0]}, test=True, try_offer=bool(f.get("offer")))
                     oid = self.shop.order_by_token(o["token"])["id"]
                     back, msg = f"/order/{oid}", "Test order created. It does not hold the unit or mark it sold."
                 elif path.startswith("/order/"):
@@ -619,7 +629,7 @@ class AdminHandler(Quiet):
         for o in rows:
             label = STATE_LABEL.get(o["state"], o["state"]) + (f" ({o['reason']})" if o["reason"] else "") + (" [test]" if o["test"] else "")
             out.append(f"<tr><td><a href='/order/{o['id']}'>#{o['id']}</a></td><td><span class='pill {e(o['state'])}'>{e(label)}</span></td>"
-                       f"<td>{e(item_text(o))}</td><td>{fmt_xbt(o['amount_sats'])}</td>"
+                       f"<td>{e(shop.item_text(o))}{' (' + str(o['discount_pct']) + '% off)' if o['discount_pct'] else ''}</td><td>{fmt_xbt(o['amount_sats'])}</td>"
                        f"<td>{when(o['created'])}</td><td>{e(o['name'])}{', ' + e(o['city']) if o['city'] else ''}</td></tr>")
         if not rows:
             out.append("<tr><td colspan='6'>No orders yet.</td></tr>")
@@ -638,9 +648,17 @@ class AdminHandler(Quiet):
         addr = "<br>".join(e(x) for x in (o["name"], o["line1"], o["line2"], " ".join(filter(None, [o["city"], o["region"], o["postal"]])), o["country"]) if x)
         if o["purged"]:
             addr = "<i>Personal details deleted.</i>"
+        units = self.shop.order_units(o)
+        items = "".join(
+            f"<tr><th>{'Item' if len(units) == 1 else 'Item ' + str(i + 1)}</th><td>{e(MODELS.get(u['model'], u['model']))}, unit {e(u['unit_code'])} <a href='/unit/{u['unit_id']}'>Open unit</a>"
+            + (f"<br><span class='fine'>{fmt_xbt(u['sats'])} XBT of the amount due</span>" if len(units) > 1 else "") + "</td></tr>"
+            for i, u in enumerate(units)) or f"<tr><th>Item</th><td>{e(self.shop.item_text(o))}</td></tr>"
+        if o["discount_pct"]:
+            items += (f"<tr><th>Discount</th><td>{o['discount_pct']}% off for the {e(o['offer'])} offer. "
+                      f"Without it: {fmt_xbt(sum(u['full_sats'] for u in units))} XBT</td></tr>")
         out = [self.banner(msg), f"<h1>Order #{o['id']}{' [test]' if o['test'] else ''}</h1>",
                f"<p><span class='pill {e(o['state'])}'>{e(label)}</span></p><table>",
-               f"<tr><th>Item</th><td>{e(item_text(o))}{(' <a href=' + chr(39) + '/unit/' + str(o['unit_id']) + chr(39) + '>Open unit</a>') if o['unit_id'] else ''}</td></tr>",
+               items,
                f"<tr><th>Amount due</th><td>{fmt_xbt(o['amount_sats'])} XBT</td></tr>",
                f"<tr><th>Received</th><td>{fmt_xbt(o['seen_sats'])} XBT seen, {fmt_xbt(o['conf_sats'])} XBT confirmed, {o['confirmations']} confirmations</td></tr>",
                f"<tr><th>Pay to</th><td><code>{e(o['address'])}</code></td></tr>",
@@ -669,6 +687,7 @@ class AdminHandler(Quiet):
             out.append("</table>")
         if o["state"] == "paid":
             out.append(f"<form method='post' action='/order/{o['id']}/ship' class='card'>{c}<label for='t'>Tracking number</label>"
+                       + ("<p class='fine'>If the machines go out in two boxes, enter both tracking numbers with a comma between them.</p>" if len(units) > 1 else "") +
                        "<input id='t' type='text' name='tracking'> <button>Mark shipped and email the buyer</button></form>")
         out.append(f"<form method='post' action='/order/{o['id']}/note' class='card'>{c}<label for='n'>Your note</label>"
                    f"<textarea id='n' name='note' rows='3'>{e(o['note'])}</textarea><p><button class='quiet'>Save note</button></p></form>")
@@ -693,8 +712,22 @@ class AdminHandler(Quiet):
                   "at that unit's price. It does not hold the unit or mark it sold. For a cheap test, make a draft unit priced at 1 USD.</p>"
                   f"<form method='post' action='/test' class='card'><input type='hidden' name='csrf' value='{s['csrf']}'>"
                   f"<label for='u'>Unit</label><select id='u' name='unit'>{opts}</select>"
+                  f"<label for='u2'>Second unit</label><select id='u2' name='unit2'><option value=''>None</option>{opts}</select>"
+                  f"<label><input type='checkbox' name='offer' value='1'> With two units, take off the {self.shop.get('offer')['percent']}% offer now, whatever today's date is</label>"
                   "<label for='em'>Email for the order emails</label><input id='em' type='email' name='email' required>"
                   "<p><button>Create test order</button></p></form>")
+
+    def offer_words(self) -> str:
+        """One sentence on what the offer is doing right now."""
+        f, off = self.shop.get("offer"), self.clock_offset()
+        at = lambda t: time.strftime("%b %d, %I:%M %p", time.gmtime(t + off)).replace(" 0", " ") + ("" if off else " UTC")
+        if not f["on"]:
+            return "The offer is switched off."
+        if now() >= f["ends"]:
+            return f"The offer ended {at(f['ends'])}."
+        if now() < f["starts"]:
+            return f"{f['percent']}% off two machines starts {at(f['starts'])} and ends {at(f['ends'])}."
+        return f"Running now: {f['percent']}% off two machines, until {at(f['ends'])}."
 
     # ---- analytics
 
@@ -766,8 +799,8 @@ class AdminHandler(Quiet):
         out.append("<h2>Orders left unpaid</h2><div class='wide'><table><tr><th>Order</th><th>Unit</th><th>Amount</th><th>Price hold ended</th><th>That unit now</th><th>Same buyer</th></tr>")
         now_ = {"for_sale": "Still for sale", "sold": "Sold", "draft": "Draft"}
         for o in r["unpaid"]:
-            out.append(f"<tr><td><a href='/order/{o['id']}'>#{o['id']}</a></td><td class='nw'>{e(o['unit_code'])}</td><td class='nw'>{fmt_xbt(o['amount_sats'])} XBT</td><td class='nw'>{local(o['closed_at'])}</td>"
-                       f"<td>{now_.get(o['unit_status'], 'Deleted')}</td><td>{'Has a paid order' if o['bought'] else 'Details deleted' if o['purged'] else 'Has not bought'}</td></tr>")
+            out.append(f"<tr><td><a href='/order/{o['id']}'>#{o['id']}</a></td><td class='nw'>{'<br>'.join(e(u['code']) for u in o['units'])}</td><td class='nw'>{fmt_xbt(o['amount_sats'])} XBT</td><td class='nw'>{local(o['closed_at'])}</td>"
+                       f"<td>{'<br>'.join(now_.get(u['status'], 'Deleted') for u in o['units'])}</td><td>{'Has a paid order' if o['bought'] else 'Details deleted' if o['purged'] else 'Has not bought'}</td></tr>")
         if not r["unpaid"]:
             out.append("<tr><td colspan='6'>None in this period.</td></tr>")
         out.append("</table></div><p class='fine'>These buyers gave their email and got payment details, then did not pay before the price hold ended. Their personal details are deleted 7 days after that.</p>")
@@ -929,6 +962,20 @@ class AdminHandler(Quiet):
                    f"<label for='su'>User name (leave empty for a relay that needs none)</label><input id='su' type='text' name='smtp_user' value='{e(smtp.get('user'))}' autocomplete='off'>"
                    f"<label for='sw'>Password</label><input id='sw' type='password' name='smtp_password' autocomplete='new-password' placeholder='{'saved, leave empty to keep' if smtp.get('password') else ''}'>"
                    "<p class='fine'>Leave both methods empty to send no emails.</p></div><p><button>Save settings</button></p></form>")
+        f, off = g("offer"), self.clock_offset()
+        stamp = lambda t: time.strftime("%Y-%m-%dT%H:%M", time.gmtime(t + off))
+        out.append(f"<form method='post' action='/offer' class='card' id='offer'><input type='hidden' name='csrf' value='{s['csrf']}'>"
+                   f"<h2>Offer on two machines</h2><p class='{'ok' if self.shop.offer() else 'bad'}'>{e(self.offer_words())}</p>"
+                   "<p>Takes a percentage off the XBT total when a buyer who came through your tagged link puts two machines in one order. "
+                   "Everyone else can also order two machines, at full price.</p>"
+                   f"<label><input type='checkbox' name='on' value='1'{' checked' if f['on'] else ''}> Offer switched on</label>"
+                   f"<label for='op'>Percent off</label><input id='op' type='number' name='percent' min='1' max='50' value='{e(f['percent'])}'>"
+                   f"<label for='ol'>Link tag</label><input id='ol' type='text' name='source' value='{e(f['source'])}'>"
+                   f"<p class='fine'>The link to share: <code>{e(g('site_url'))}/?utm_source={e(f['source'])}</code>. Anyone who has the link gets the offer.</p>"
+                   f"<label for='o1'>Starts</label><input id='o1' type='datetime-local' name='starts' value='{stamp(f['starts'])}'>"
+                   f"<label for='o2'>Ends</label><input id='o2' type='datetime-local' name='ends' value='{stamp(f['ends'])}'>"
+                   f"<p class='fine'>{'In your own time zone.' if off else 'In UTC, because this browser has not told the page its time zone.'} An order counts if it is placed before the end.</p>"
+                   "<p><button>Save offer</button></p></form>")
         out.append(f"<form method='post' action='/test-alert' class='card'><input type='hidden' name='csrf' value='{s['csrf']}'>"
                    "<h2>Send a test alert</h2><p>Save your settings first. Sends one alert to your alert address and to Notifications in StartOS.</p>"
                    "<p><button class='quiet'>Send test alert</button></p></form>")
@@ -938,7 +985,7 @@ class AdminHandler(Quiet):
         out.append(f"<form method='post' action='/check-outbound' class='card'><input type='hidden' name='csrf' value='{s['csrf']}'>"
                    "<h2>Privacy check</h2><p>Shows the address that xbt.live and your mail server see when this service contacts them. "
                    "Run it after setting Outbound Traffic to StartTunnel in StartOS. It asks api.ipify.org once, and only when you click.</p>"
-                   "<p><button class='quiet'>Check my outbound address</button></p></form>")
+                   "<p><button class='quiet'>Check my outbound address</button></p></form><script src='/static/analytics.js' defer></script>")
         self.page("Settings", "".join(out))
 
     def outbound_address(self) -> str:

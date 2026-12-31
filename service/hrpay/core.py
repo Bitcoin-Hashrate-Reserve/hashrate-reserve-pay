@@ -53,7 +53,12 @@ DEFAULTS = {
     "smtp": {"host": "", "port": 465, "user": "", "password": "", "from": ""},
     "mail_hook": {"url": "", "secret": ""},
     "alert_to": [],
+    # Money off an order of two machines, for buyers who came through one link. Times are in seconds, UTC.
+    # Opening day is January 4th, 2027, midnight to midnight in Indiana.
+    "offer": {"on": True, "source": "discord", "percent": 20, "starts": 1799038800, "ends": 1799125200},
 }
+
+MAX_UNITS = 2  # machines in one order
 
 
 class ShopError(Exception):
@@ -64,12 +69,6 @@ class ShopError(Exception):
         self.code = code
         self.message = message
         self.status = status
-
-
-def item_text(o) -> str:
-    """How an order's machine is named to the buyer and the owner."""
-    name = MODELS.get(o["model"], o["model"])
-    return f"{name}, unit {o['unit_code']}" if o["unit_code"] else f"{o['qty']} x {name}"
 
 
 def now() -> int:
@@ -194,6 +193,10 @@ CREATE TABLE IF NOT EXISTS orders (
   paid_at INTEGER, shipped_at INTEGER, closed_at INTEGER, tracking TEXT NOT NULL DEFAULT '',
   note TEXT NOT NULL DEFAULT '', purged INTEGER NOT NULL DEFAULT 0, test INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS orders_state ON orders (state);
+CREATE TABLE IF NOT EXISTS order_units (
+  order_id INTEGER NOT NULL, unit_id INTEGER NOT NULL, unit_code TEXT NOT NULL, model TEXT NOT NULL,
+  price_usd REAL NOT NULL, full_sats INTEGER NOT NULL, PRIMARY KEY (order_id, unit_id));
+CREATE INDEX IF NOT EXISTS order_units_unit ON order_units (unit_id);
 CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY, order_id INTEGER, kind TEXT NOT NULL DEFAULT '', to_addr TEXT, subject TEXT, body TEXT, html TEXT,
     created INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_try INTEGER, sent_at INTEGER, error TEXT NOT NULL DEFAULT ''
@@ -338,6 +341,13 @@ class Shop:
             self.db.execute("ALTER TABLE orders ADD COLUMN unit_code TEXT NOT NULL DEFAULT ''")
         if "visit" not in have:  # set only while the order is open, so a finished visit can be counted as paid
             self.db.execute("ALTER TABLE orders ADD COLUMN visit TEXT NOT NULL DEFAULT ''")
+        if "discount_pct" not in have:
+            self.db.execute("ALTER TABLE orders ADD COLUMN discount_pct INTEGER NOT NULL DEFAULT 0")
+            self.db.execute("ALTER TABLE orders ADD COLUMN offer TEXT NOT NULL DEFAULT ''")
+        # Orders made before an order could hold two machines.
+        self.db.execute("INSERT INTO order_units (order_id, unit_id, unit_code, model, price_usd, full_sats) "
+                        "SELECT id, unit_id, unit_code, model, peg_usd, amount_sats FROM orders o WHERE unit_id IS NOT NULL "
+                        "AND NOT EXISTS (SELECT 1 FROM order_units ou WHERE ou.order_id = o.id)")
 
     # ---- units: each machine for sale is its own listing
 
@@ -354,7 +364,53 @@ class Shop:
 
     def unit_held(self, uid: int) -> bool:
         """True while a buyer's open order is keeping this unit off the shelf."""
-        return bool(self.db.execute(f"SELECT 1 FROM orders WHERE unit_id = ? AND test = 0 AND {HOLDING} LIMIT 1", (uid,)).fetchone())
+        return bool(self.db.execute(f"SELECT 1 FROM orders o JOIN order_units ou ON ou.order_id = o.id "
+                                    f"WHERE ou.unit_id = ? AND o.test = 0 AND {HOLDING} LIMIT 1", (uid,)).fetchone())
+
+    # ---- what is in an order
+
+    def order_units(self, o) -> list:
+        """The machines in an order, each with `sats`, its own share of the amount due after any discount.
+        The shares always add up to the amount due, so a refund for one machine has a clear figure."""
+        rows = [dict(r) for r in self.db.execute("SELECT * FROM order_units WHERE order_id = ? ORDER BY rowid", (o["id"],))]
+        left = o["amount_sats"]
+        for i, r in enumerate(rows):
+            r["sats"] = left if i == len(rows) - 1 else r["full_sats"] * (100 - o["discount_pct"]) // 100
+            left -= r["sats"]
+        return rows
+
+    def item_text(self, o) -> str:
+        """How an order's machines are named to the buyer and the owner."""
+        units = self.order_units(o)
+        if not units:
+            return f"{o['qty']} x {MODELS.get(o['model'], o['model'])}"
+        return " and ".join(f"{MODELS.get(u['model'], u['model'])}, unit {u['unit_code']}" for u in units)
+
+    # ---- the offer on two machines
+
+    def offer(self) -> dict | None:
+        """The offer while it is running or still to come, otherwise None."""
+        f = self.get("offer")
+        return f if f["on"] and now() < f["ends"] else None
+
+    def offer_percent(self, count: int, source) -> int:
+        """Percent off an order of `count` machines from a buyer who came through `source`."""
+        f = self.offer()
+        return f["percent"] if f and f["starts"] <= now() and count == MAX_UNITS and source == f["source"] else 0
+
+    def set_offer(self, on: bool, source: str, percent, starts: int, ends: int) -> None:
+        source = str(source).strip().lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,39}", source):
+            raise ShopError("bad", "The link tag can hold small letters, numbers, dots and dashes.")
+        try:
+            percent = int(percent)
+        except (TypeError, ValueError):
+            percent = 0
+        if not 1 <= percent <= 50:
+            raise ShopError("bad", "The discount must be from 1 to 50 percent.")
+        if ends <= starts:
+            raise ShopError("bad", "The offer must end after it starts.")
+        self.set("offer", {"on": bool(on), "source": source, "percent": percent, "starts": int(starts), "ends": int(ends)})
 
     def add_unit(self, model: str, price_usd) -> int:
         if model not in MODELS:
@@ -415,7 +471,7 @@ class Shop:
 
     def delete_unit(self, uid: int) -> None:
         with self.lock:
-            if self.db.execute("SELECT 1 FROM orders WHERE unit_id = ? AND test = 0 LIMIT 1", (uid,)).fetchone():
+            if self.db.execute("SELECT 1 FROM orders o JOIN order_units ou ON ou.order_id = o.id WHERE ou.unit_id = ? AND o.test = 0 LIMIT 1", (uid,)).fetchone():
                 raise ShopError("has_orders", "This unit has an order, so it cannot be deleted. Set it to Draft instead.")
             u = self.unit_by_id(uid)
             if not u:
@@ -582,20 +638,37 @@ class Shop:
             if prices:
                 entry["price_xbt"] = prices[0]
             models[m] = entry
-        return {"open": not reason, "reason": reason, "units": units, "models": models, "max_per_order": 1,
-                "countries": self.get("countries"), "lock_minutes": int(self.get("lock_minutes"))}
+        out = {"open": not reason, "reason": reason, "units": units, "models": models, "max_per_order": MAX_UNITS,
+               "countries": self.get("countries"), "lock_minutes": int(self.get("lock_minutes")), "now": now()}
+        f = self.offer()
+        if f:
+            out["offer"] = {"source": f["source"], "percent": f["percent"], "units": MAX_UNITS, "starts": f["starts"], "ends": f["ends"]}
+        return out
 
     # ---- orders
 
-    def create_order(self, data: dict, test: bool = False) -> dict:
+    def _wanted(self, data: dict, test: bool) -> list:
+        """The one or two units a buyer asked for."""
+        codes = data.get("units") if data.get("units") is not None else [data.get("unit")]
+        if not isinstance(codes, list) or not 1 <= len(codes) <= MAX_UNITS:
+            raise ShopError("bad_units", f"An order can hold one or {MAX_UNITS} machines.")
+        found = []
+        for code in codes:
+            u = self.unit_by_code(code)
+            if not u or (u["status"] != "for_sale" and not test):
+                raise ShopError("no_unit", f"Unit {u['code']} is no longer for sale." if u and len(codes) > 1 else "That machine is no longer for sale.", 409)
+            found.append(u)
+        if len({u["id"] for u in found}) != len(found):
+            raise ShopError("bad_units", "Pick two different machines.")
+        return found
+
+    def create_order(self, data: dict, test: bool = False, try_offer: bool = False) -> dict:
+        """`try_offer` is for the owner's own test orders: it takes the offer off whatever the date or the link."""
         if not isinstance(data, dict):
             raise ShopError("bad_request", "The order could not be read.")
         if data.get("website"):  # a field real buyers never see or fill
             raise ShopError("bad_request", "The order could not be read.")
-        unit = self.unit_by_code(data.get("unit"))
-        if not unit or (unit["status"] != "for_sale" and not test):
-            raise ShopError("no_unit", "That machine is no longer for sale.", 409)
-        model, qty = unit["model"], 1
+        units = self._wanted(data, test)
         clean = {}
         for f, limit in LIMITS.items():
             v = data.get(f) or ""
@@ -630,25 +703,43 @@ class Shop:
             self._created = [t for t in self._created if t > cutoff]
             if not test and len(self._created) >= int(self.get("hourly_order_cap")):
                 raise ShopError("busy", "The shop is busy. Try again in a little while.", 429)
-            unit = self.unit_by_id(unit["id"])  # read again now that nothing else can change it
-            if not test and (not unit or unit["status"] != "for_sale" or self.unit_held(unit["id"])):
-                raise ShopError("sold_out", "Someone else is buying that machine right now.", 409)
+            units = [self.unit_by_id(u["id"]) for u in units]  # read again now that nothing else can change them
+            for u in units:
+                if not test and (not u or u["status"] != "for_sale" or self.unit_held(u["id"])):
+                    raise ShopError("sold_out", f"Someone else is buying unit {u['code']} right now." if u and len(units) > 1
+                                    else "Someone else is buying that machine right now.", 409)
+            pct = self.get("offer")["percent"] if try_offer and test and len(units) == MAX_UNITS else self.offer_percent(len(units), data.get("offer"))
+            if data.get("discount") is not None and data["discount"] != pct:
+                # The buyer was shown another total, for example because the offer ended while the form was open.
+                raise ShopError("offer_changed", "The offer has changed since this page opened. Check the new total, then continue.", 409)
             usd = self.price.usd()
-            peg = float(unit["price_usd"])
-            sats = math.ceil(peg / usd * SATS)
+            # Each machine is rounded up exactly as its price is shown in the shop, then the discount comes off the sum.
+            full = [math.ceil(float(u["price_usd"]) / usd * SATS) for u in units]
+            sats = -(-sum(full) * (100 - pct) // 100)
+            peg = round(sum(float(u["price_usd"]) for u in units) * (100 - pct) / 100, 2)
             token = secrets.token_urlsafe(24)
             t = now()
-            cur = self.db.execute(
-                "INSERT INTO orders (token, created, expires, state, model, qty, amount_sats, rate_usd, peg_usd, address, "
-                "name, line1, line2, city, region, postal, country, email, refund_address, test, unit_id, unit_code) "
-                "VALUES (?, ?, ?, 'waiting', ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (token, t, t + int(self.get("lock_minutes")) * 60, model, qty, sats, usd, peg,
-                 clean["name"], clean["line1"], clean["line2"], clean["city"], clean["region"], clean["postal"],
-                 clean["country"], clean["email"], clean["refund_address"], 1 if test else 0, unit["id"], unit["code"]))
-            oid = cur.lastrowid
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                oid = self.db.execute(
+                    "INSERT INTO orders (token, created, expires, state, model, qty, amount_sats, rate_usd, peg_usd, address, "
+                    "name, line1, line2, city, region, postal, country, email, refund_address, test, unit_id, unit_code, discount_pct, offer) "
+                    "VALUES (?, ?, ?, 'waiting', ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (token, t, t + int(self.get("lock_minutes")) * 60, units[0]["model"], len(units), sats, usd, peg,
+                     clean["name"], clean["line1"], clean["line2"], clean["city"], clean["region"], clean["postal"],
+                     clean["country"], clean["email"], clean["refund_address"], 1 if test else 0, units[0]["id"], units[0]["code"],
+                     pct, self.get("offer")["source"] if pct else "")).lastrowid
+                for u, f in zip(units, full):
+                    self.db.execute("INSERT INTO order_units (order_id, unit_id, unit_code, model, price_usd, full_sats) VALUES (?, ?, ?, ?, ?, ?)",
+                                    (oid, u["id"], u["code"], u["model"], float(u["price_usd"]), f))
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
             try:
                 addr = self._take_address(oid)
             except (RpcError, ShopError):
+                self.db.execute("DELETE FROM order_units WHERE order_id = ?", (oid,))
                 self.db.execute("DELETE FROM orders WHERE id = ?", (oid,))
                 raise ShopError("node_unavailable", "Ordering is paused right now.", 503) from None
             self.db.execute("UPDATE orders SET address = ? WHERE id = ?", (addr, oid))
@@ -672,7 +763,10 @@ class Shop:
 
     def public_view(self, o) -> dict:
         """What a buyer holding the private link may see. No name, address or email."""
+        units = self.order_units(o)
         return {
+            "units": [{"code": u["unit_code"], "model_name": MODELS.get(u["model"], u["model"])} for u in units],
+            "discount_percent": o["discount_pct"], "full_xbt": fmt_xbt(sum(u["full_sats"] for u in units) or o["amount_sats"]),
             "token": o["token"], "state": o["state"], "reason": o["reason"] if o["state"] == "attention" else "",
             "model": o["model"], "model_name": MODELS.get(o["model"], o["model"]), "qty": o["qty"], "unit": o["unit_code"],
             "amount_xbt": fmt_xbt(o["amount_sats"]), "address": o["address"], "created": o["created"],
@@ -744,7 +838,7 @@ class Shop:
                     continue
                 if conf_sats >= o["amount_sats"]:
                     if not o["test"]:
-                        self.db.execute("UPDATE units SET status = 'sold', sold_at = ? WHERE id = ?", (t, o["unit_id"]))
+                        self.db.execute("UPDATE units SET status = 'sold', sold_at = ? WHERE id IN (SELECT unit_id FROM order_units WHERE order_id = ?)", (t, o["id"]))
                     note = o["note"]
                     if conf_sats > o["amount_sats"]:
                         note = (note + " " if note else "") + f"Overpaid by {fmt_xbt(conf_sats - o['amount_sats'])} XBT."
@@ -788,8 +882,8 @@ class Shop:
             raise ShopError("bad_state", "That order cannot be cancelled.")
         with self.lock:
             if o["state"] == "paid" and not o["test"]:
-                # The unit comes off Sold, as a draft, so the owner decides whether to list it again.
-                self.db.execute("UPDATE units SET status = 'draft', sold_at = NULL WHERE id = ?", (o["unit_id"],))
+                # Its machines come off Sold, as drafts, so the owner decides whether to list them again.
+                self.db.execute("UPDATE units SET status = 'draft', sold_at = NULL WHERE id IN (SELECT unit_id FROM order_units WHERE order_id = ?)", (o["id"],))
             self._set_state(o, "cancelled", "", closed_at=now())
             if not o["seen_sats"]:
                 self.db.execute("UPDATE addresses SET released_at = ? WHERE order_id = ? AND address = ?", (now(), oid, o["address"]))
@@ -800,8 +894,8 @@ class Shop:
             raise ShopError("bad_state", "No such order.")
         with self.lock:
             if o["state"] == "paid" and not o["test"]:
-                # The unit comes off Sold, as a draft, so the owner decides whether to list it again.
-                self.db.execute("UPDATE units SET status = 'draft', sold_at = NULL WHERE id = ?", (o["unit_id"],))
+                # Its machines come off Sold, as drafts, so the owner decides whether to list them again.
+                self.db.execute("UPDATE units SET status = 'draft', sold_at = NULL WHERE id IN (SELECT unit_id FROM order_units WHERE order_id = ?)", (o["id"],))
             self._set_state(o, "refunded", "", closed_at=now(), note=(o["note"] + " " if o["note"] else "") + "Refunded. " + str(note)[:300])
 
     def set_note(self, oid: int, note: str) -> None:
@@ -954,10 +1048,11 @@ class Shop:
         if not o or not o["email"]:
             return
         shop, link = self.get("shop_name"), f"{self.get('site_url')}/order/?id={o['token']}"
-        item = item_text(o)
+        item = self.item_text(o)
+        off = f"Discount: {o['discount_pct']}% off, already taken off this amount\n" if o["discount_pct"] else ""
         if kind == "created":
             subject = f"Your order at {shop}: payment details"
-            body = (f"Thanks for your order.\n\nItem: {item}\nAmount to pay: {fmt_xbt(o['amount_sats'])} XBT\n"
+            body = (f"Thanks for your order.\n\nItem: {item}\nAmount to pay: {fmt_xbt(o['amount_sats'])} XBT\n{off}"
                     f"Pay to this address: {o['address']}\n\nThis price is held for {self.get('lock_minutes')} minutes. "
                     f"Send the exact amount in one payment.\n\nFollow your order here:\n{link}\n\n"
                     "Keep that link private. Anyone who has it can see the status of this order.\n")
@@ -977,7 +1072,7 @@ class Shop:
         shop, site = x(self.get("shop_name")), self.get("site_url")
         red, ink, muted, line, soft = "#9B091C", "#1C1B1A", "#55524E", "#D9D6D1", "#F6F5F3"
         font = "font-family:Helvetica,Arial,sans-serif;"
-        item = x(item_text(o))
+        units = self.order_units(o)
         amount = fmt_xbt(o["amount_sats"])
         title, lede, at = {
             "created": ("Your order", "Send your payment to finish this order.", 0),
@@ -1011,7 +1106,10 @@ class Shop:
             steps += (f'<td width="25%" valign="top" style="padding:0 3px"><div style="border-top:5px solid {color};padding-top:8px;'
                       f'{font}font-size:13px;line-height:1.3;color:{text};font-weight:{weight}">{name}</div></td>')
 
-        rows = [("Item", item), ("Amount", f"{amount} XBT")]
+        rows = [("Item" if len(units) < 2 else f"Item {i + 1}", x(f"{MODELS.get(u['model'], u['model'])}, unit {u['unit_code']}")) for i, u in enumerate(units)] or [("Item", x(self.item_text(o)))]
+        if o["discount_pct"]:
+            rows += [("Price before discount", f"{fmt_xbt(sum(u['full_sats'] for u in units))} XBT"), ("Discount", f"{o['discount_pct']}% off")]
+        rows.append(("Amount", f"{amount} XBT"))
         if kind == "shipped":
             rows.append(("Tracking", x(o["tracking"] or "Not provided")))
         facts = "".join(
@@ -1069,7 +1167,9 @@ class Shop:
         }[kind]
         if o["test"]:
             title = f"Test: {title[0].lower()}{title[1:]}"
-        rows = [("Order", f"#{o['id']}"), ("Item", item_text(o)), ("Amount", f"{fmt_xbt(o['amount_sats'])} XBT")]
+        rows = [("Order", f"#{o['id']}"), ("Item", self.item_text(o)), ("Amount", f"{fmt_xbt(o['amount_sats'])} XBT")]
+        if o["discount_pct"]:
+            rows.append(("Discount", f"{o['discount_pct']}% off, already taken off"))
         if kind == "attention":
             rows.append(("Received", f"{fmt_xbt(o['seen_sats'])} XBT"))
         self._alert(level, title, lede, rows, todo, o["id"], f"owner_{kind}")

@@ -100,6 +100,13 @@ class FakeNode:
         raise AssertionError(method)
 
 
+def wait_for(ready, seconds=5):
+    end = time.time() + seconds
+    while not ready() and time.time() < end:
+        time.sleep(0.02)
+    assert ready(), "waited too long"
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -629,6 +636,190 @@ class Alerts(Base):
         self.assertEqual(self.shop.notices(), [])
 
 
+class TwoMachines(Base):
+    PAIR = ["KD-001", "HS-001"]
+
+    def setUp(self):
+        super().setUp()
+        self.shop.update_unit(self.unit("HS-001")["id"], {"price_usd": 333.33})
+        self.running()
+
+    def running(self, starts=-60, ends=3600, on=True, percent=20):
+        self.shop.set_offer(on, "discord", percent, core.now() + starts, core.now() + ends)
+
+    def pair(self, **over):
+        return self.order(**{"unit": None, "units": list(self.PAIR), **over})
+
+    def states(self):
+        return [self.unit(c)["status"] for c in self.PAIR]
+
+    def test_both_machines_are_held_then_sold_together(self):
+        o = self.pair()
+        self.assertEqual([u["code"] for u in o["units"]], self.PAIR)
+        self.assertEqual((o["amount_xbt"], o["discount_percent"]), ("7.33330000", 0))      # no link, no discount
+        st = {u["code"]: u["state"] for u in self.shop.status()["units"]}
+        self.assertEqual((st["KD-001"], st["HS-001"], st["KD-002"]), ("reserved", "reserved", "available"))
+        for code in self.PAIR:
+            self.assertRaises(ShopError, self.order, unit=code)
+        self.node.pay(o["address"], self.row(o)["amount_sats"], 2)
+        self.shop.tick()
+        self.assertEqual((self.row(o)["state"], self.states()), ("paid", ["sold", "sold"]))
+        self.assertEqual(self.unit("KD-002")["status"], "for_sale")
+
+    def test_both_come_back_when_the_order_ends(self):
+        o = self.pair()
+        self.shop.db.execute("UPDATE orders SET expires = 1")
+        self.shop.tick()
+        self.assertEqual({u["state"] for u in self.shop.status()["units"]}, {"available"})
+        for finish in (self.shop.cancel, lambda i: self.shop.mark_refunded(i, "tx")):
+            for c in self.PAIR:
+                self.shop.update_unit(self.unit(c)["id"], {"status": "for_sale"})
+            o = self.pair()
+            self.node.pay(o["address"], self.row(o)["amount_sats"], 2)
+            self.shop.tick()
+            self.assertEqual(self.states(), ["sold", "sold"])
+            finish(self.row(o)["id"])
+            self.assertEqual(self.states(), ["draft", "draft"])
+            self.assertEqual(self.unit("KD-002")["status"], "for_sale")
+
+    def test_nothing_is_held_when_one_of_the_two_is_gone(self):
+        self.order(unit="HS-001")
+        with self.assertRaises(ShopError) as err:
+            self.pair()
+        self.assertEqual((err.exception.code, "HS-001" in err.exception.message), ("sold_out", True))
+        self.assertFalse(self.shop.unit_held(self.unit("KD-001")["id"]))
+        self.shop.update_unit(self.unit("KD-002")["id"], {"status": "draft"})
+        with self.assertRaises(ShopError) as err:
+            self.order(unit=None, units=["KD-001", "KD-002"])
+        self.assertEqual((err.exception.code, "KD-002" in err.exception.message), ("no_unit", True))
+        self.assertEqual(self.shop.db.execute("SELECT COUNT(*) AS n FROM orders").fetchone()["n"], 1)
+
+    def test_only_one_or_two_different_machines(self):
+        for bad in ([], ["KD-001"] * 2, ["KD-001", "KD-002", "KD-003"], "KD-001", {"a": 1}, [None], ["KD-001", 7], [["KD-001"]]):
+            self.assertRaises(ShopError, self.order, unit=None, units=bad)
+        self.assertEqual(self.shop.db.execute("SELECT (SELECT COUNT(*) FROM orders) + (SELECT COUNT(*) FROM order_units) AS n").fetchone()["n"], 0)
+
+    def test_the_discount_needs_the_link_two_machines_and_the_right_day(self):
+        pct = lambda **o: self.shop.offer_percent(o.get("n", 2), o.get("src", "discord"))
+        self.assertEqual((pct(), pct(n=1), pct(src="reddit"), pct(src=None), pct(src=["discord"])), (20, 0, 0, 0, 0))
+        self.running(starts=60); self.assertEqual(pct(), 0)                       # not started
+        self.running(starts=-7200, ends=-1); self.assertEqual(pct(), 0)           # over
+        self.running(on=False); self.assertEqual(pct(), 0)                        # switched off
+        self.running()
+        one = self.order(unit="KD-002", offer="discord")
+        self.assertEqual((one["amount_xbt"], one["discount_percent"]), ("4.00000000", 0))
+        two = self.pair(offer="discord")
+        self.assertEqual((two["full_xbt"], two["amount_xbt"], two["discount_percent"]), ("7.33330000", "5.86664000", 20))
+        row = self.row(two)
+        self.assertEqual((row["offer"], row["peg_usd"], row["qty"]), ("discord", 586.66, 2))
+        shares = self.shop.order_units(row)
+        self.assertEqual(sum(u["sats"] for u in shares), row["amount_sats"])
+        self.assertEqual([u["sats"] for u in shares], [320000000, 266664000])
+
+    def test_shares_always_add_up_and_never_undercharge(self):
+        for usd in (133.74, 97.13, 211.017, 3.3333):
+            for pct in (1, 7, 20, 33, 50):
+                self.rate["USD"] = usd
+                self.shop.price._checked = 0
+                self.running(percent=pct)
+                row = self.row(self.pair(offer="discord"))
+                units = self.shop.order_units(row)
+                full = sum(u["full_sats"] for u in units)
+                self.assertEqual(sum(u["sats"] for u in units), row["amount_sats"])
+                self.assertTrue(0 <= row["amount_sats"] * 100 - full * (100 - pct) < 100)
+                self.shop.cancel(row["id"])
+
+    def test_paying_the_discounted_amount_is_enough_and_less_is_not(self):
+        o = self.pair(offer="discord")
+        self.node.pay(o["address"], self.row(o)["amount_sats"] - 1, 2)
+        self.shop.tick(); self.shop.tick()
+        self.assertEqual((self.row(o)["state"], self.row(o)["reason"]), ("attention", "underpaid"))
+        self.assertTrue(all(self.shop.unit_held(self.unit(c)["id"]) for c in self.PAIR))
+        self.node.pay(o["address"], 1, 2)
+        self.shop.tick()
+        self.assertEqual((self.row(o)["state"], self.states()), ("paid", ["sold", "sold"]))
+
+    def test_a_buyer_is_never_charged_more_than_the_page_showed(self):
+        self.running(starts=-7200, ends=-1)
+        with self.assertRaises(ShopError) as err:
+            self.pair(offer="discord", discount=20)
+        self.assertEqual((err.exception.code, err.exception.status), ("offer_changed", 409))
+        self.assertFalse(self.shop.unit_held(self.unit("KD-001")["id"]))
+        self.assertEqual(self.pair(offer="discord", discount=0)["discount_percent"], 0)
+
+    def test_the_buyer_cannot_choose_the_discount(self):
+        for trick in ({"discount": 50}, {"discount": 100, "offer": "discord"}, {"discount_pct": 90}, {"percent": 90}):
+            if "discount" in trick:                                    # a total the shop never offered
+                with self.assertRaises(ShopError) as err:
+                    self.pair(**trick)
+                self.assertEqual(err.exception.code, "offer_changed")
+            else:                                                       # fields the shop does not know are ignored
+                o = self.pair(**trick)
+                self.assertEqual((o["discount_percent"], o["amount_xbt"]), (0, "7.33330000"))
+                self.shop.cancel(self.row(o)["id"])
+
+    def test_emails_and_alerts_name_both_machines_and_the_discount(self):
+        self.shop.set("alert_to", ["owner@example.com"])
+        self.pair(offer="discord")
+        wait_for(lambda: len(self.mail) >= 2)
+        for to, subject, body, page in self.mail:
+            for text in (body, page):
+                for part in ("KD-001", "HS-001", "20% off", "5.86664000"):
+                    self.assertIn(part, text, (to, part))
+                self.assertNotIn("USD", text)
+
+    def test_status_shows_the_offer_only_while_it_matters(self):
+        self.assertEqual((self.shop.status()["offer"]["percent"], self.shop.status()["max_per_order"]), (20, 2))
+        self.running(starts=600); self.assertIn("offer", self.shop.status())       # still to come
+        self.running(on=False); self.assertNotIn("offer", self.shop.status())
+        self.running(starts=-7200, ends=-1); self.assertNotIn("offer", self.shop.status())
+
+    def test_opening_day_is_the_default(self):
+        f = core.DEFAULTS["offer"]
+        local = lambda t: time.strftime("%Y-%m-%d %H:%M", time.gmtime(t - 5 * 3600))
+        self.assertEqual((f["on"], f["percent"], f["source"], local(f["starts"]), local(f["ends"])), (True, 20, "discord", "2027-01-04 00:00", "2027-01-05 00:00"))
+
+    def test_offer_settings_are_checked(self):
+        t = core.now()
+        for bad in ((True, "", 20, t, t + 9), (True, "a b", 20, t, t + 9), (True, "x", 0, t, t + 9), (True, "x", 51, t, t + 9), (True, "x", None, t, t + 9), (True, "x", 20, t, t)):
+            self.assertRaises(ShopError, self.shop.set_offer, *bad)
+
+    def test_reports_count_both_machines_once(self):
+        o = self.pair(offer="discord")
+        self.node.pay(o["address"], self.row(o)["amount_sats"], 2)
+        self.shop.tick()
+        self.order(unit=None, units=["KD-002", "KD-003"])
+        self.shop.db.execute("UPDATE orders SET expires = 1 WHERE state = 'waiting'")
+        self.shop.tick()
+        r = self.shop.visits.report("7")
+        self.assertEqual((r["orders"], r["paid"]), (2, 1))
+        self.assertEqual({u["code"]: (u["orders"], u["paid"]) for u in r["units"]}, {"KD-001": (1, 1), "HS-001": (1, 1), "KD-002": (1, 0), "KD-003": (1, 0)})
+        self.assertEqual([[u["code"] for u in o["units"]] for o in r["unpaid"]], [["KD-002", "KD-003"]])
+
+    def test_orders_from_before_keep_working(self):
+        o = self.order(unit="KD-002")
+        self.shop.db.execute("DROP TABLE order_units")
+        self.shop.db.execute("ALTER TABLE orders DROP COLUMN discount_pct"); self.shop.db.execute("ALTER TABLE orders DROP COLUMN offer")
+        self.shop.db.close()
+        self.shop = Shop(self.tmp.name, self.node, price_fetch=lambda url: dict(self.rate), mailer=lambda *a, **k: None)
+        self.shop.tick()
+        self.assertTrue(self.shop.unit_held(self.unit("KD-002")["id"]))
+        self.assertRaises(ShopError, self.order, unit="KD-002")
+        self.assertEqual(self.shop.item_text(self.row(o)), "Goldshell KD-Box, unit KD-002")
+        self.node.pay(o["address"], self.row(o)["amount_sats"], 2)
+        self.shop.tick()
+        self.assertEqual((self.row(o)["state"], self.unit("KD-002")["status"]), ("paid", "sold"))
+
+    def test_a_test_order_can_try_the_offer_early_without_touching_stock(self):
+        self.running(starts=9999, ends=99999)
+        o = self.shop.create_order({**BUYER, "unit": None, "units": self.PAIR}, test=True, try_offer=True)
+        self.assertEqual(o["discount_percent"], 20)
+        self.node.pay(o["address"], self.row(o)["amount_sats"], 2)
+        self.shop.tick()
+        self.assertEqual((self.row(o)["state"], self.states()), ("paid", ["for_sale", "for_sale"]))
+        self.assertEqual(self.pair(offer="discord", try_offer=True)["discount_percent"], 0)     # a real buyer cannot do that
+
+
 class VisitCounting(Base):
     V = "0123456789abcdef" * 2
 
@@ -685,12 +876,12 @@ class VisitCounting(Base):
         self.shop.create_order({**BUYER, "unit": "KD-003"}, test=True)
         self.shop.db.execute("UPDATE orders SET expires = 1")
         self.shop.tick()
-        self.assertEqual([(u["unit_code"], u["unit_status"], u["bought"]) for u in self.shop.visits.report("7")["unpaid"]],
+        self.assertEqual([(u["units"][0]["code"], u["units"][0]["status"], u["bought"]) for u in self.shop.visits.report("7")["unpaid"]],
                          [("KD-002", "for_sale", 0), ("KD-001", "for_sale", 0)])
         again = self.order()
         self.node.pay(again["address"], self.row(again)["amount_sats"], 2)
         self.shop.tick()
-        self.assertEqual([(u["unit_code"], u["unit_status"], u["bought"]) for u in self.shop.visits.report("7")["unpaid"]],
+        self.assertEqual([(u["units"][0]["code"], u["units"][0]["status"], u["bought"]) for u in self.shop.visits.report("7")["unpaid"]],
                          [("KD-002", "for_sale", 0), ("KD-001", "sold", 1)])
 
     def test_junk_bots_and_order_pages_are_not_counted(self):
@@ -803,6 +994,17 @@ class Http(Base):
         self.assertEqual(self.req(self.base + "/v1/orders/" + "A" * 32)[0], 404)
         self.assertEqual(self.req(self.base + "/v1/orders", BUYER, {"Origin": ORIGIN, "Content-Type": "application/json"})[0], 409)
 
+    def test_two_machines_over_http(self):
+        self.shop.set_offer(True, "discord", 20, core.now() - 60, core.now() + 3600)
+        hdr = {"Origin": ORIGIN, "Content-Type": "application/json"}
+        order = {**{k: v for k, v in BUYER.items() if k != "unit"}, "units": ["KD-001", "HS-001"], "offer": "discord", "discount": 20}
+        code, _, body = self.req(self.base + "/v1/orders", order, hdr)
+        o = json.loads(body)
+        self.assertEqual((code, o["amount_xbt"], o["full_xbt"], o["discount_percent"]), (201, "6.40000000", "8.00000000", 20))
+        self.assertNotIn("USD", body.decode())
+        self.assertEqual(self.req(self.base + "/v1/orders", {**order, "units": ["KD-001", "KD-002"]}, hdr)[0], 409)
+        self.assertEqual(self.req(self.base + "/v1/orders", {**order, "units": ["KD-002", "KD-003"], "discount": 50}, hdr)[0], 409)
+
     def test_photos_are_served_to_everyone_and_nothing_else_is(self):
         name = self.shop.add_photo(self.unit("KD-001")["id"], jpeg())
         code, headers, body = self.req(self.base + "/v1/photos/" + name)
@@ -889,7 +1091,8 @@ class Http(Base):
     def test_admin_sign_in_and_actions(self):
         import http.cookiejar, re, urllib.parse
         core.save_password(self.tmp.name, "a-long-test-password")
-        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
         post = lambda path, **f: opener.open(self.admin + path, urllib.parse.urlencode(f).encode(), timeout=10).read().decode()
         get = lambda path: opener.open(self.admin + path, timeout=10).read().decode()
         self.assertIn("Wrong password", post("/login", password="nope"))
@@ -931,6 +1134,23 @@ class Http(Base):
             self.assertIn("&lt;script&gt;", page)
             self.assertNotIn("<script>alert", page)
         self.assertIn("hrtz", get("/static/analytics.js"))
+
+        # The offer: set in the owner's own time zone, then tried on a test order before it starts.
+        self.assertIn("20% off two machines", get("/settings"))
+        jar.set_cookie(http.cookiejar.Cookie(0, "hrtz", "-300", None, False, "127.0.0.1", True, False, "/", True, False, None, False, None, None, {}))
+        page = post("/offer", csrf=csrf, on="1", percent="15", source="Discord", starts="2031-01-04T00:00", ends="2031-01-05T00:00")
+        self.assertEqual({k: self.shop.get("offer")[k] for k in ("on", "percent", "source")}, {"on": True, "percent": 15, "source": "discord"})
+        self.assertEqual(self.shop.get("offer")["starts"], 1925269200)          # midnight in Indiana, not in UTC
+        self.assertIn("Offer saved", page)
+        self.assertIn("ended" if core.now() > 1925269200 else "starts Jan 4", page)
+        self.assertIn("Not done", post("/offer", csrf=csrf, on="1", percent="15", source="discord", starts="", ends=""))
+        page = post("/test", csrf=csrf, unit="KD-001", unit2="HS-002", email="me@example.com", offer="1")
+        for part in ("Item 1", "Item 2", "KD-001", "HS-002", "15% off for the discord offer", "of the amount due"):
+            self.assertIn(part, page)
+        self.assertIn("(15% off)", get("/"))
+        self.assertIn("Not done", post("/test", csrf=csrf, unit="KD-001", unit2="KD-001", email="me@example.com"))
+        post("/offer", csrf=csrf, percent="15", source="discord", starts="2031-01-04T00:00", ends="2031-01-05T00:00")
+        self.assertIn("The offer is switched off", get("/settings"))
         self.assertIn("fetch(", get("/static/admin.js"))
         post(f"/unit/{uid}/photo-delete", csrf=csrf, name=name)
         self.assertEqual(self.unit("HS-002")["photos"], "[]")

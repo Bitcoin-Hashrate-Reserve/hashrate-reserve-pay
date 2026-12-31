@@ -176,7 +176,7 @@ class Visits:
         seen = {(r["page"], r["unit"]): r["n"] for r in rows(
             "SELECT page, unit, COUNT(DISTINCT visit) AS n FROM hits WHERE unit != '' AND kind != 'click' AND hour >= ? AND hour < ? GROUP BY page, unit", lo, hi)}
         ordered = {r["unit_code"]: r for r in rows(
-            f"SELECT unit_code, COUNT(*) AS n, SUM(paid_at IS NOT NULL) AS paid FROM orders WHERE {real} GROUP BY unit_code", lo, hi)}
+            f"SELECT ou.unit_code, COUNT(*) AS n, SUM(o.paid_at IS NOT NULL) AS paid FROM orders o JOIN order_units ou ON ou.order_id = o.id WHERE {real} GROUP BY ou.unit_code", lo, hi)}
         units = []
         for u in self.shop.units():
             o = ordered.get(u["code"], {"n": 0, "paid": 0})
@@ -187,9 +187,11 @@ class Visits:
         units.sort(key=lambda r: (-r["views"], -r["checkout"], r["code"]))
 
         unpaid = rows(
-            "SELECT o.id, o.unit_id, o.unit_code, o.amount_sats, o.closed_at, o.purged, u.status AS unit_status, "
+            "SELECT o.id, o.amount_sats, o.closed_at, o.purged, o.discount_pct, "
             "EXISTS (SELECT 1 FROM orders p WHERE p.id != o.id AND p.test = 0 AND p.paid_at IS NOT NULL AND p.email IS NOT NULL AND p.email = o.email) AS bought "
-            f"FROM orders o LEFT JOIN units u ON u.id = o.unit_id WHERE o.state = 'expired' AND o.{real.replace('created', 'o.created')} ORDER BY o.id DESC LIMIT 50", lo, hi)
+            f"FROM orders o WHERE o.state = 'expired' AND o.{real.replace('created', 'o.created')} ORDER BY o.id DESC LIMIT 50", lo, hi)
+        for u in unpaid:
+            u["units"] = rows("SELECT ou.unit_code AS code, u.status FROM order_units ou LEFT JOIN units u ON u.id = ou.unit_id WHERE ou.order_id = ? ORDER BY ou.rowid", u["id"])
         return {"period": period, "chart": chart, "visits": sum(visits.values()), "views": sum(views.values()),
                 "phones": one("SELECT SUM(phone) AS n FROM visits WHERE hour >= ? AND hour < ?", lo, hi),
                 "funnel": funnel, "orders": orders, "paid": paid, "pages": pages, "clicks": clicks, "sources": sources,
